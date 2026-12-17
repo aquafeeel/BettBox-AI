@@ -1,3 +1,11 @@
+# BettBox-AI 开发分支
+
+基于 Bettbox 的 Windows AI 应用保护专版，当前尚无可替代现有安装的正式版本。
+
+[实施计划](docs/ai/ROADMAP.md) · [当前状态](memory/current-state.md) · [恢复约定](rules.md)
+
+---
+
 <div align="center">
 
 <h1>Bettbox</h1>

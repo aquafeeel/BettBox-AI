@@ -1,3 +1,5 @@
+import 'package:bett_box/views/ai_guard.dart';
+
 import 'dart:async';
 
 import 'package:bett_box/common/common.dart';
@@ -108,6 +110,13 @@ List<ToolsShortcut> getToolsShortcuts(
   }
 
   return [
+    if (system.isWindows)
+      ToolsShortcut(
+        icon: const AppIcon(Icons.shield_outlined),
+        title: 'AI 保护',
+        subtitle: '固定住宅 IP 与保护服务状态',
+        builder: (_) => const AiGuardView(),
+      ),
     for (final entry in SidebarFlyoutEntry.supportedValues)
       if (entries.contains(entry))
         ?switch (entry) {
