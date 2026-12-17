@@ -23,6 +23,7 @@ type packetSender struct {
 	queue    []C.PacketAdapter
 	draining bool
 	closed   bool
+	deadline udpDeadline
 
 	// destination NAT mapping
 	originToTarget map[string]netip.Addr
@@ -66,7 +67,22 @@ func (s *packetSender) RestoreReadFrom(addr netip.Addr) netip.Addr {
 	return addr
 }
 
-func (s *packetSender) processPacket(pc C.PacketConn, packet C.PacketAdapter) {
+type udpDeadline struct {
+	last time.Time
+}
+
+func (d *udpDeadline) refresh(pc C.PacketConn) {
+	now := time.Now()
+	if !d.last.IsZero() {
+		if elapsed := now.Sub(d.last); elapsed >= 0 && elapsed < time.Second {
+			return
+		}
+	}
+	d.last = now
+	_ = pc.SetReadDeadline(now.Add(udpTimeout))
+}
+
+func (s *packetSender) processPacket(pc C.PacketConn, packet C.PacketAdapter) bool {
 	defer packet.Drop()
 	metadata := packet.Metadata()
 
@@ -91,18 +107,18 @@ func (s *packetSender) processPacket(pc C.PacketConn, packet C.PacketAdapter) {
 			//       but we want keep sequence sending so can't open a new goroutine
 			if err := pc.ResolveUDP(s.ctx, metadata); err != nil {
 				log.Warnln("[UDP] Resolve Ip error: %s", err)
-				return
+				return false
 			}
 		}
 
 		if !metadata.DstIP.IsValid() {
 			log.Warnln("[UDP] Destination ip not valid: %#v", metadata)
-			return
+			return false
 		}
 		s.AddMapping(originMetadata, metadata)
 		addr = metadata.UDPAddr()
 	}
-	_ = handleUDPToRemote(packet, pc, addr)
+	return handleUDPToRemote(packet, pc, addr) == nil
 }
 
 func (s *packetSender) Process(pc C.PacketConn, proxy C.WriteBackProxy) {
@@ -128,6 +144,7 @@ func (s *packetSender) drain() {
 		}
 		s.queue = spare
 		s.mu.Unlock()
+		sent := false
 		for index, packet := range batch {
 			batch[index] = nil
 			if s.ctx.Err() != nil {
@@ -137,7 +154,12 @@ func (s *packetSender) drain() {
 			if proxy != nil {
 				proxy.UpdateWriteBack(packet)
 			}
-			s.processPacket(pc, packet)
+			if s.processPacket(pc, packet) {
+				sent = true
+			}
+		}
+		if sent && s.ctx.Err() == nil {
+			s.deadline.refresh(pc)
 		}
 		spare = batch[:0]
 	}
@@ -180,8 +202,6 @@ func handleUDPToRemote(packet C.UDPPacket, pc C.PacketConn, addr *net.UDPAddr) e
 	if _, err := pc.WriteTo(packet.Data(), addr); err != nil {
 		return err
 	}
-	// reset timeout
-	_ = pc.SetReadDeadline(time.Now().Add(udpTimeout))
 
 	return nil
 }
@@ -194,9 +214,10 @@ func handleUDPToLocal(writeBack C.WriteBack, pc C.PacketConn, sender C.PacketSen
 		natTable.Delete(key)
 	}()
 
+	var deadline udpDeadline
 	writeBackAddrPort, _ := writeBack.(C.WriteBackAddrPort)
 	for {
-		_ = pc.SetReadDeadline(time.Now().Add(udpTimeout))
+		deadline.refresh(pc)
 		data, put, from, err := pc.WaitReadFrom()
 		if err != nil {
 			return

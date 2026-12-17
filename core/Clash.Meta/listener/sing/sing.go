@@ -256,7 +256,21 @@ func (h *ListenerHandler) handlePacket(ctx context.Context, cPacket *packet, sou
 	if destination.IsIP() && destination.Fqdn == "" {
 		cMetadata.RawDstAddr = destination.Unwrap().UDPAddr()
 	}
-	inbound.ApplyAdditions(cMetadata, inbound.WithDstAddr(destination), inbound.WithSrcAddr(source), inbound.WithInAddr(cPacket.InAddr()))
+	if destination.IsIP() && destination.Port != 0 {
+		cMetadata.DstIP = destination.Addr.Unmap()
+		cMetadata.DstPort = destination.Port
+	} else {
+		inbound.ApplyAdditions(cMetadata, inbound.WithDstAddr(destination))
+	}
+	if source.IsIP() && source.Port != 0 {
+		cMetadata.SrcIP = source.Addr.Unmap()
+		cMetadata.SrcPort = source.Port
+	} else {
+		inbound.ApplyAdditions(cMetadata, inbound.WithSrcAddr(source))
+	}
+	if inAddr := cPacket.InAddr(); inAddr != nil {
+		inbound.ApplyAdditions(cMetadata, inbound.WithInAddr(inAddr))
+	}
 	inbound.ApplyAdditions(cMetadata, h.Additions...)
 	inbound.ApplyAdditions(cMetadata, getAdditions(ctx)...)
 
