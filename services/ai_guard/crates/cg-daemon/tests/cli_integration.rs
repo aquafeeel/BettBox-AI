@@ -36,7 +36,7 @@ fn real_daemon_console_and_cli_binaries_roundtrip() {
     let dir = tempfile::tempdir().unwrap();
     let pipe = unique_pipe();
 
-    // Pre-plant a WAL journal to verify daemon --console heals it on startup.
+    // Explicitly recover a WAL before starting. Startup itself must never clean residue.
     let store = JournalStore::new(dir.path());
     store
         .begin_tx(
@@ -55,6 +55,13 @@ fn real_daemon_console_and_cli_binaries_roundtrip() {
         )
         .unwrap();
     assert!(store.path().exists());
+
+    let restore = Command::new(cli_bin)
+        .args(["--restore", "--pipe", &pipe, "--data-dir", &dir.path().to_string_lossy(), "--timeout-ms", "100"])
+        .output()
+        .expect("explicit offline recovery in disposable VM");
+    assert_eq!(restore.status.code(), Some(0));
+    assert!(!store.path().exists());
 
     let child = Command::new(daemon_bin)
         .args([
@@ -81,7 +88,7 @@ fn real_daemon_console_and_cli_binaries_roundtrip() {
         }
     };
 
-    // Journal was healed on startup before pipe server started.
+    // Startup did not create or consume another recovery journal.
     assert!(!store.path().exists());
 
     // Complete onboarding via IPC so daemon transitions from Unconfigured -> Armed.

@@ -668,7 +668,7 @@ impl RealEngineActor {
         probe_runner: Arc<dyn ProbeRunner>,
         recovery_executor: Arc<dyn RecoveryExecutor>,
         probe_event_tx: SyncSender<CoordinatorEvent>,
-    ) -> BootstrappedActor {
+    ) -> Result<BootstrappedActor, String> {
         Self::bootstrap_with_syncer(
             data_dir,
             driver,
@@ -686,11 +686,14 @@ impl RealEngineActor {
         recovery_executor: Arc<dyn RecoveryExecutor>,
         probe_event_tx: SyncSender<CoordinatorEvent>,
         leak_shield_syncer: LeakShieldSyncFn,
-    ) -> BootstrappedActor {
+    ) -> Result<BootstrappedActor, String> {
         let now = now_unix_secs();
-        let _ = journal::ensure_secure_data_dir(&data_dir);
+        journal::ensure_secure_data_dir(&data_dir)?;
         let journal = JournalStore::new(&data_dir);
         let heal_report = journal::heal_on_startup(&journal, &*recovery_executor);
+        if !heal_report.ok || !heal_report.verified {
+            return Err(heal_report.summary);
+        }
 
         let config_store = ConfigStore::new(&data_dir);
         let _ = config_store.backup_legacy_once();
@@ -1018,13 +1021,13 @@ impl RealEngineActor {
         }
         let initial_snapshot = actor.build_snapshot(now);
 
-        BootstrappedActor {
+        Ok(BootstrappedActor {
             actor,
             initial_snapshot,
             heal_report,
             process_scanner,
             bettbox,
-        }
+        })
     }
 
     #[cfg(test)]
@@ -6423,7 +6426,7 @@ mod tests {
         let (handle, _) = start_coordinator_with(|event_tx| {
             let boot = RealEngineActor::bootstrap_with_syncer(
                 data_dir, driver, runner, recovery, event_tx, syncer,
-            );
+            ).unwrap();
             (boot.initial_snapshot, Box::new(boot.actor), ())
         });
         handle
@@ -6464,7 +6467,7 @@ mod tests {
             recovery,
             tx,
             noop_shield_syncer(),
-        )
+        ).unwrap()
         .actor;
         actor.engine.config = make_cfg("US");
         actor.engine.config.preset = PolicyPreset::StrictStaticIp;
@@ -7838,7 +7841,7 @@ mod tests {
         let data_dir = dir.path().to_path_buf();
         let drv_clone = driver.clone();
         let (coord, ()) = start_coordinator_with(|event_tx| {
-            let boot = RealEngineActor::bootstrap(data_dir, drv_clone, runner, recovery, event_tx);
+            let boot = RealEngineActor::bootstrap(data_dir, drv_clone, runner, recovery, event_tx).unwrap();
             (boot.initial_snapshot, Box::new(boot.actor), ())
         });
 
@@ -7929,7 +7932,7 @@ mod tests {
         let drv_clone = driver.clone();
         let syncer_clone = mock_syncer.clone();
         let (coord, ()) = start_coordinator_with(|event_tx| {
-            let boot = RealEngineActor::bootstrap(data_dir, drv_clone, runner, recovery, event_tx);
+            let boot = RealEngineActor::bootstrap(data_dir, drv_clone, runner, recovery, event_tx).unwrap();
             let actor = boot.actor.with_leak_shield_syncer(syncer_clone);
             (boot.initial_snapshot, Box::new(actor), ())
         });
@@ -8058,7 +8061,7 @@ mod tests {
         let recovery2 = Arc::new(MockRecoveryExecutor::new(MockRecoveryState::default()));
         let d_path = disarmed_dir.path().to_path_buf();
         let (coord2, ()) = start_coordinator_with(|event_tx| {
-            let boot = RealEngineActor::bootstrap(d_path, driver, runner2, recovery2, event_tx);
+            let boot = RealEngineActor::bootstrap(d_path, driver, runner2, recovery2, event_tx).unwrap();
             let actor = boot.actor.with_leak_shield_syncer(disarmed_syncer);
             (boot.initial_snapshot, Box::new(actor), ())
         });
@@ -8541,7 +8544,7 @@ mod tests {
         let (coord, ()) = start_coordinator_with(|event_tx| {
             let boot = RealEngineActor::bootstrap_with_syncer(
                 data_dir, drv_c, run_c, rec_c, event_tx, sync_c,
-            );
+            ).unwrap();
             (boot.initial_snapshot, Box::new(boot.actor), ())
         });
         assert_eq!(calls.load(Ordering::Acquire), 0, "Unconfigured skips sync");
@@ -8567,7 +8570,7 @@ mod tests {
         let (coord2, ()) = start_coordinator_with(|event_tx| {
             let boot = RealEngineActor::bootstrap_with_syncer(
                 data_dir2, driver, runner, recovery, event_tx, syncer,
-            );
+            ).unwrap();
             (boot.initial_snapshot, Box::new(boot.actor), ())
         });
         assert_eq!(
@@ -8653,7 +8656,7 @@ mod tests {
         let (coord, ()) = start_coordinator_with(|event_tx| {
             let boot = RealEngineActor::bootstrap_with_syncer(
                 d_path, drv_c, runner, recovery, event_tx, syncer,
-            );
+            ).unwrap();
             (boot.initial_snapshot, Box::new(boot.actor), ())
         });
 

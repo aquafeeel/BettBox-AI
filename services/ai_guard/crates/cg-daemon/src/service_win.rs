@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::Arc;
 
-use crate::coordinator::{start_coordinator_with, CoordinatorHandle};
+use crate::coordinator::{try_start_coordinator_with, CoordinatorActor, CoordinatorHandle};
 use crate::engine_runtime::{BackgroundMonitorHandle, ProbeRunner, RealEngineActor};
 use crate::ipc_pipe::PipeServer;
 use crate::journal::{HealReport, RecoveryExecutor};
@@ -166,10 +166,11 @@ pub struct DaemonRuntime {
 
 impl DaemonRuntime {
     /// Initializes the daemon:
-    /// 1. Bootstraps [`RealEngineActor`] (which runs `journal::heal_on_startup()` deterministically BEFORE opening IPC).
-    /// 2. Starts the single-writer mutation coordinator holding O(1) `GuardSnapshot`.
-    /// 3. Starts the SDDL-secured Named Pipe IPC server.
-    /// 4. Optionally starts the background monitor & telemetry scheduler loop.
+    /// 1. Inspects startup residue before any actors or workers. Pending recovery refuses startup.
+    /// 2. Bootstraps [`RealEngineActor`] with a read-only startup inspection.
+    /// 3. Starts the single-writer mutation coordinator holding O(1) `GuardSnapshot`.
+    /// 4. Starts the SDDL-secured Named Pipe IPC server.
+    /// 5. Optionally starts the background monitor & telemetry scheduler loop.
     pub fn start(
         config: DaemonConfig,
         driver: Arc<dyn PlatformDriver>,
@@ -180,20 +181,20 @@ impl DaemonRuntime {
         let data_dir = config.data_dir.clone();
         let bg_driver = driver.clone();
         let (coordinator, (heal_report, process_scanner, bettbox)) =
-            start_coordinator_with(|event_tx| {
+            try_start_coordinator_with(|event_tx| {
                 let boot = RealEngineActor::bootstrap(
                     data_dir,
                     driver,
                     probe_runner,
                     recovery_executor,
                     event_tx,
-                );
-                (
+                )?;
+                Ok::<_, String>((
                     boot.initial_snapshot,
-                    Box::new(boot.actor),
+                    Box::new(boot.actor) as Box<dyn CoordinatorActor>,
                     (boot.heal_report, boot.process_scanner, boot.bettbox),
-                )
-            });
+                ))
+            })?;
 
         let pipe_server = match PipeServer::start(&config.pipe_name, coordinator.clone()) {
             Ok(srv) => srv,
@@ -880,7 +881,7 @@ mod tests {
     }
 
     #[test]
-    fn daemon_runtime_startup_heals_wal_then_serves_pipe_and_honors_stop_policies() {
+    fn daemon_runtime_holds_residue_until_explicit_recovery_and_honors_stop_policies() {
         let dir = tempfile::tempdir().unwrap();
         let store = JournalStore::new(dir.path());
         store
@@ -916,10 +917,18 @@ mod tests {
             enable_background_loop: false,
         };
 
+        let held = DaemonRuntime::start(cfg.clone(), driver.clone(), runner.clone(), exec.clone());
+        assert!(matches!(held, Err(ref message) if message.contains("Startup held")));
+        assert!(store.path().exists());
+        assert_eq!(exec.state.lock().unwrap().firewall_rules.len(), 1);
+        assert_eq!(exec.state.lock().unwrap().calls, vec!["list_startup_firewall_rules"]);
+
+        // Only an explicit recovery action may remove the residue.
+        assert!(crate::journal::heal_offline(&store, &*exec).ok);
         let runtime =
             DaemonRuntime::start(cfg.clone(), driver.clone(), runner.clone(), exec.clone())
                 .unwrap();
-        assert_eq!(runtime.heal_report().status, HealStatus::RecoveredFromCrash);
+        assert_eq!(runtime.heal_report().status, HealStatus::Clean);
         assert!(!store.path().exists());
 
         let mut client = PipeClient::connect(&pipe, 2000).unwrap();
@@ -959,11 +968,17 @@ mod tests {
             "PreserveFailClosed must preserve WAL journal across shutdown"
         );
 
-        // Next boot heals it and then graceful Flow B stop cleans everything cleanly without disarming.
+        // Next boot remains held, with no additional mutations.
+        let calls_before = exec.state.lock().unwrap().calls.len();
+        let held = DaemonRuntime::start(cfg.clone(), driver.clone(), runner.clone(), exec.clone());
+        assert!(matches!(held, Err(ref message) if message.contains("Startup held")));
+        assert!(store.path().exists());
+        assert_eq!(&exec.state.lock().unwrap().calls[calls_before..], &["list_startup_firewall_rules"]);
+        assert!(crate::journal::heal_offline(&store, &*exec).ok);
         let runtime2 = DaemonRuntime::start(cfg, driver, runner, exec.clone()).unwrap();
         assert_eq!(
             runtime2.heal_report().status,
-            HealStatus::RecoveredFromCrash
+            HealStatus::Clean
         );
         assert!(!store.path().exists());
         assert!(exec.state.lock().unwrap().firewall_rules.is_empty());

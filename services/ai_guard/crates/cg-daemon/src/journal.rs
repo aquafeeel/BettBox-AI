@@ -4,10 +4,9 @@
 //! NIC disable, timezone/location alignment) MUST persist and `sync_all` a WAL
 //! transaction via [`JournalStore::begin_tx`] BEFORE touching the OS.
 //!
-//! On startup (and offline `--restore`), [`heal_on_startup`] / [`heal_offline`]
-//! deterministically rolls back uncommitted or orphaned residue via an injected
-//! [`RecoveryExecutor`], verifies cleanup (`list_managed_firewall_rules` == 0),
-//! and clears the journal only after verified success.
+//! Startup inspection never rolls back protection. Explicit offline `--restore`
+//! uses [`heal_offline`] to roll back residue through [`RecoveryExecutor`],
+//! verify cleanup, and clear the journal only after verified success.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -736,6 +735,12 @@ impl JournalStore {
 
 /// Platform recovery execution hook plugged in by `cg-platform` in Wave-2 (and mocked in Wave-1 tests).
 pub trait RecoveryExecutor: Send + Sync {
+    /// Read-only inventory including primary, shield and persistent strict-egress rules.
+    /// Missing support must fail startup inspection, never imply an empty inventory.
+    fn list_startup_firewall_rules(&self) -> Result<Vec<String>, String> {
+        Err("startup firewall inventory is unsupported by this recovery executor".into())
+    }
+
     /// Lists currently installed firewall rules whose names start with `ClaudeGuard `.
     fn list_managed_firewall_rules(&self) -> Result<Vec<String>, String>;
 
@@ -766,6 +771,10 @@ pub trait RecoveryExecutor: Send + Sync {
 pub struct NoopRecoveryExecutor;
 
 impl RecoveryExecutor for NoopRecoveryExecutor {
+    fn list_startup_firewall_rules(&self) -> Result<Vec<String>, String> {
+        Err("no-op executor cannot verify system protection state".into())
+    }
+
     fn list_managed_firewall_rules(&self) -> Result<Vec<String>, String> {
         Ok(Vec::new())
     }
@@ -804,6 +813,16 @@ impl PlatformRecoveryExecutor {
 }
 
 impl RecoveryExecutor for PlatformRecoveryExecutor {
+    fn list_startup_firewall_rules(&self) -> Result<Vec<String>, String> {
+        let firewall = self.driver.firewall();
+        let mut names = Vec::new();
+        for prefix in ["BettBoxAI-Guard", cg_platform::egress_win::STRICT_EGRESS_RULE_PREFIX] {
+            let rules = firewall.enumerate_rules(prefix).map_err(|err| err.to_string())?;
+            names.extend(rules.into_iter().map(|rule| rule.name));
+        }
+        Ok(names)
+    }
+
     fn clear_strict_egress_rules(&self) -> Result<usize, String> {
         let report = self
             .driver
@@ -948,9 +967,50 @@ impl HealReport {
     }
 }
 
-/// Executes startup WAL crash-residue detection, deterministic rollback, and post-cleanup verification.
+/// Inspects startup residue without changing rules, adapters, environment or WAL.
+/// A verified result means no residue was found. It does not verify protection coverage.
 pub fn heal_on_startup(store: &JournalStore, executor: &dyn RecoveryExecutor) -> HealReport {
-    run_heal(store, executor)
+    let mut report = HealReport {
+        status: HealStatus::Clean,
+        ok: true,
+        verified: false,
+        journal_tx_id: None,
+        items: Vec::new(),
+        remaining_rules: Vec::new(),
+        summary: String::new(),
+    };
+    match store.load() {
+        LoadedJournal::NotFound => {}
+        LoadedJournal::Uncommitted(_) | LoadedJournal::Committed(_) => {
+            report.push("preserve_journal", false, "Recovery journal retained for explicit recovery");
+        }
+        LoadedJournal::Corrupt(_) => {
+            report.status = HealStatus::CorruptJournal;
+            report.push("preserve_journal", false, "Corrupt recovery journal retained");
+        }
+        LoadedJournal::Unreadable(_) => {
+            report.push("read_journal", false, "Recovery journal could not be read");
+        }
+    }
+    match executor.list_startup_firewall_rules() {
+        Ok(rules) => {
+            report.remaining_rules = rules;
+            if !report.remaining_rules.is_empty() {
+                report.push("preserve_rules", false, "Existing protection rules retained");
+            }
+        }
+        Err(_) => report.push("inspect_rules", false, "Firewall inventory could not be verified"),
+    }
+    report.verified = report.ok;
+    if report.ok {
+        report.summary = "Startup inspection found no protection residue".into();
+    } else {
+        if report.status != HealStatus::CorruptJournal {
+            report.status = HealStatus::Failed;
+        }
+        report.summary = "Startup held without cleanup. Explicit recovery is required".into();
+    }
+    report
 }
 
 /// Executes offline WAL recovery (used by `claudeguard-cli --restore` when the daemon service is stopped).
@@ -1311,6 +1371,16 @@ pub(crate) mod tests {
     }
 
     impl RecoveryExecutor for MockRecoveryExecutor {
+        fn list_startup_firewall_rules(&self) -> Result<Vec<String>, String> {
+            let mut st = self.state.lock().unwrap();
+            st.calls.push("list_startup_firewall_rules".into());
+            if st.fail_list_rules {
+                return Err("mock COM query failure".into());
+            }
+            Ok(st.firewall_rules.iter().filter(|name| is_managed_firewall_rule(name))
+                .chain(st.strict_egress_rules.iter()).cloned().collect())
+        }
+
         fn clear_strict_egress_rules(&self) -> Result<usize, String> {
             let mut st = self.state.lock().unwrap();
             st.calls.push("clear_strict_egress_rules".into());
@@ -1461,7 +1531,7 @@ pub(crate) mod tests {
             ..Default::default()
         });
 
-        let report = heal_on_startup(&store, &exec);
+        let report = heal_offline(&store, &exec);
         assert_eq!(report.status, HealStatus::RecoveredFromCrash);
         assert!(report.ok);
         assert!(report.verified);
@@ -1479,7 +1549,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn wal_committed_active_crash_also_recovers_on_boot() {
+    fn explicit_restore_recovers_committed_active_crash() {
         let dir = tempfile::tempdir().unwrap();
         let store = JournalStore::new(dir.path());
         let (steps, baseline) = sample_steps_and_baseline();
@@ -1497,14 +1567,14 @@ pub(crate) mod tests {
             ..Default::default()
         });
 
-        let report = heal_on_startup(&store, &exec);
+        let report = heal_offline(&store, &exec);
         assert_eq!(report.status, HealStatus::RecoveredFromCrash);
         assert!(report.ok && report.verified);
         assert!(!store.path().exists());
     }
 
     #[test]
-    fn orphaned_rules_without_journal_are_detected_and_cleaned() {
+    fn explicit_restore_cleans_orphaned_rules_without_journal() {
         let dir = tempfile::tempdir().unwrap();
         let store = JournalStore::new(dir.path());
         let exec = MockRecoveryExecutor::new(MockRecoveryState {
@@ -1515,7 +1585,7 @@ pub(crate) mod tests {
             ..Default::default()
         });
 
-        let report = heal_on_startup(&store, &exec);
+        let report = heal_offline(&store, &exec);
         assert_eq!(report.status, HealStatus::RecoveredOrphans);
         assert!(report.ok);
         assert!(report.verified);
@@ -1535,7 +1605,7 @@ pub(crate) mod tests {
             ..Default::default()
         });
 
-        let report = heal_on_startup(&store, &exec);
+        let report = heal_offline(&store, &exec);
         assert_eq!(report.status, HealStatus::CorruptJournal);
         assert!(!report.ok);
         assert!(report.verified);
@@ -1558,7 +1628,7 @@ pub(crate) mod tests {
             ..Default::default()
         });
 
-        let report = heal_on_startup(&store, &exec);
+        let report = heal_offline(&store, &exec);
         assert_eq!(report.status, HealStatus::Failed);
         assert!(!report.ok);
         assert!(!report.verified);
@@ -1627,7 +1697,7 @@ pub(crate) mod tests {
         });
         std::fs::write(store.path(), serde_json::to_vec(&forged_json).unwrap()).unwrap();
         let exec = MockRecoveryExecutor::new(MockRecoveryState::default());
-        let report = heal_on_startup(&store, &exec);
+        let report = heal_offline(&store, &exec);
         assert_eq!(report.status, HealStatus::Failed);
         assert!(!report.ok);
         assert!(exec.state.lock().unwrap().calls.is_empty());
@@ -1656,7 +1726,7 @@ pub(crate) mod tests {
             fail_remove_rule: Some("BettBoxAI-Guard Cut All".into()),
             ..Default::default()
         });
-        let report = heal_on_startup(&store, &exec);
+        let report = heal_offline(&store, &exec);
         assert_eq!(report.status, HealStatus::Failed);
         assert!(!report.ok);
         assert!(!report.verified);

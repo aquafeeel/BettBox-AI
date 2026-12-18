@@ -320,8 +320,18 @@ pub fn start_coordinator_with<T, F>(factory: F) -> (CoordinatorHandle, T)
 where
     F: FnOnce(SyncSender<CoordinatorEvent>) -> (GuardSnapshot, Box<dyn CoordinatorActor>, T),
 {
+    try_start_coordinator_with::<T, _, std::convert::Infallible>(|tx| Ok(factory(tx)))
+        .unwrap_or_else(|never| match never {})
+}
+
+/// Fallible initialization completes before spawning the mutation worker.
+/// Initialization errors cannot leave a partially initialized actor running.
+pub fn try_start_coordinator_with<T, F, E>(factory: F) -> Result<(CoordinatorHandle, T), E>
+where
+    F: FnOnce(SyncSender<CoordinatorEvent>) -> Result<(GuardSnapshot, Box<dyn CoordinatorActor>, T), E>,
+{
     let (tx, rx) = mpsc::sync_channel::<CoordinatorEvent>(QUEUE_CAPACITY);
-    let (initial_snapshot, mut actor, extra) = factory(tx.clone());
+    let (initial_snapshot, mut actor, extra) = factory(tx.clone())?;
     let snapshot = SnapshotStore::new(initial_snapshot);
     let stopped = Arc::new(AtomicBool::new(false));
     let worker_snapshot = snapshot.clone();
@@ -345,7 +355,7 @@ where
         })
         .expect("failed to spawn mutation coordinator thread");
 
-    (
+    Ok((
         CoordinatorHandle {
             snapshot,
             tx,
@@ -353,7 +363,7 @@ where
             worker: Arc::new(Mutex::new(Some(handle))),
         },
         extra,
-    )
+    ))
 }
 
 /// Starts the single-writer mutation coordinator thread and returns its [`CoordinatorHandle`].
