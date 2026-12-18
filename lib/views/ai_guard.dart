@@ -1,7 +1,9 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:bett_box/ai_guard/ai_guard.dart';
+import 'package:bett_box/ai_guard/ip_reputation_runtime.dart';
 
 import 'residential_draft.dart';
+import 'ip_reputation.dart';
 
 class AiGuardView extends StatefulWidget {
   const AiGuardView({super.key, this.loadStatus, this.loadBase});
@@ -77,6 +79,11 @@ class _AiGuardViewState extends State<AiGuardView> {
             ),
           ),
         ),
+      ),
+      const SizedBox(height: 24),
+      IpReputationView(
+        loadNodes: loadReputationNodes,
+        check: checkNodeReputation,
       ),
       const SizedBox(height: 24),
       Text('固定住宅 IP 设置流程', style: Theme.of(context).textTheme.titleLarge),
