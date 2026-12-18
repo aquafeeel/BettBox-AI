@@ -1,9 +1,12 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:bett_box/ai_guard/ai_guard.dart';
 
+import 'residential_draft.dart';
+
 class AiGuardView extends StatefulWidget {
-  const AiGuardView({super.key, this.loadStatus});
+  const AiGuardView({super.key, this.loadStatus, this.loadBase});
   final Future<AiGuardSnapshot> Function()? loadStatus;
+  final Future<Map<String, Object?>> Function()? loadBase;
   @override
   State<AiGuardView> createState() => _AiGuardViewState();
 }
@@ -80,6 +83,10 @@ class _AiGuardViewState extends State<AiGuardView> {
       const SizedBox(height: 12),
       const Text('1. 导入机场订阅\n2. 选择前置节点并填写住宅代理\n3. 选择需要保护的软件\n4. 核验实际出口后开启保护'),
       const SizedBox(height: 16),
+      if (widget.loadBase != null) ...[
+        ResidentialDraftView(loadBase: widget.loadBase!),
+        const SizedBox(height: 16),
+      ],
       const Text(
         '开发预览版目前接入只读状态。统一配置、后台安装和保护启停尚未接入，请继续使用现有 ClaudeGuard 管理保护。此页面不会修改代理或防火墙，也不会自动启动 AI 软件。',
       ),

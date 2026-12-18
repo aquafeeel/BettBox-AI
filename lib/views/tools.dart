@@ -1,6 +1,9 @@
 import 'package:bett_box/views/ai_guard.dart';
 
 import 'dart:async';
+import 'dart:convert';
+
+import 'package:yaml/yaml.dart';
 
 import 'package:bett_box/common/common.dart';
 import 'package:bett_box/enum/enum.dart';
@@ -115,7 +118,18 @@ List<ToolsShortcut> getToolsShortcuts(
         icon: const AppIcon(Icons.shield_outlined),
         title: 'AI 保护',
         subtitle: '固定住宅 IP 与保护服务状态',
-        builder: (_) => const AiGuardView(),
+        builder: (_) => AiGuardView(
+          loadBase: () async {
+            if (globalState.config.currentProfile == null) {
+              throw const FormatException('No active profile');
+            }
+            final content = await globalState.getRuntimeConfigContent(
+              patchConfig: globalState.config.patchClashConfig,
+            );
+            return (jsonDecode(jsonEncode(loadYaml(content))) as Map)
+                .cast<String, Object?>();
+          },
+        ),
       ),
     for (final entry in SidebarFlyoutEntry.supportedValues)
       if (entries.contains(entry))
