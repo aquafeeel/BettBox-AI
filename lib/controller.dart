@@ -5,6 +5,7 @@ import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:archive/archive_io.dart';
+import 'package:bett_box/ai_guard/config_apply.dart';
 import 'package:bett_box/clash/clash.dart';
 import 'package:bett_box/enum/enum.dart';
 import 'package:bett_box/helper/helper.dart';
@@ -442,29 +443,10 @@ class AppController {
     );
     await globalState.stageColdStartScript(params.scriptedConfig);
     _cancelDelayTests();
-    var result = await clashCore.setupConfig(params);
-    var message = result.message;
-    if (message.isNotEmpty && params.scriptedConfig.isNotEmpty) {
-      commonPrint.warn('Script config rejected: $message', module: 'Script');
-      globalState.showNotifier(
-        '${appLocalizations.profileParseErrorDesc}: $message',
-      );
-      final managed = currentProfile.runsManagedScript;
-      final fallbackScripted =
-          managed &&
-              ManagedScript.syncedVersion(globalState.config.managedProps) !=
-                  null
-          ? await globalState.writeBundledManagedConfig(currentProfile)
-          : '';
-      if (!managed || fallbackScripted.isNotEmpty) {
-        await globalState.stageColdStartScript(fallbackScripted);
-        result = await clashCore.setupConfig(
-          params.copyWith(scriptedConfig: fallbackScripted),
-        );
-        message = result.message;
-      }
-    }
-    if (message.isNotEmpty) throw message;
+    final result = await applyConfigOnce(
+      apply: () => clashCore.setupConfig(params),
+      errorMessage: (result) => result.message,
+    );
     _appliedMode = realPatchConfig.mode;
     _applyGlobalSelection(result.global);
     _loadedProfileId = currentProfile.id;

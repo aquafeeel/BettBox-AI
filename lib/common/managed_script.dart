@@ -624,7 +624,9 @@ class ManagedScript {
   static Future<String> read(ManagedProps props) async {
     if (syncedVersion(props) != null) {
       final file = File(await appPath.getScriptPath(managedScriptId));
-      if (await file.exists()) return file.readAsString();
+      // A selected custom script must remain authoritative even if its file
+      // disappeared. The caller reports failure without substituting bundled rules.
+      return file.readAsString();
     }
     return readBundled();
   }

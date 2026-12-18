@@ -102,14 +102,16 @@ extension GlobalStateScripts on GlobalState {
   Future<String> _writeScriptedConfig(Profile profile) async {
     if (!_scriptActive(profile)) return '';
     final managed = profile.runsManagedScript;
-    try {
+    return requireScriptedConfig(() async {
       final script = managed
           ? await ManagedScript.script(
               config.managedProps,
               nodeNames: config.nodes.regionNodeNames,
             )
           : config.scriptProps.scriptOf(profile);
-      if (script == null) return '';
+      if (script == null) {
+        throw const ConfigApplyFailure(ConfigApplyFailureStage.script);
+      }
       final refresh = managed && providerRefreshProfileId == profile.id;
       if (refresh) providerRefreshProfileId = null;
       return await writeScriptedConfig(
@@ -119,44 +121,7 @@ extension GlobalStateScripts on GlobalState {
         refresh: refresh,
         nodes: _scriptNodes(profile),
       );
-    } catch (e) {
-      commonPrint.error('Execution failed: $e', module: 'Script');
-      showNotifier('${appLocalizations.profileParseErrorDesc}: $e');
-      if (!managed) return '';
-      if (ManagedScript.syncedVersion(config.managedProps) != null) {
-        final bundled = await writeBundledManagedConfig(profile);
-        if (bundled.isNotEmpty) return bundled;
-      }
-      final last = await _lastManagedConfig(profile);
-      if (last.isEmpty) rethrow;
-      return last;
-    }
-  }
-
-  Future<String> _lastManagedConfig(Profile profile) async {
-    final relayPath = await appPath.relayPath;
-    final separator = Platform.pathSeparator;
-    final cacheFile = File(
-      '$relayPath${separator}cache-${profile.id}-managed.json',
-    );
-    if (!await cacheFile.exists()) return '';
-    final file = File('$relayPath${separator}scripted-$_nextRelayStamp.json');
-    await cacheFile.copy(file.path);
-    return file.path;
-  }
-
-  Future<String> writeBundledManagedConfig(Profile profile) async {
-    try {
-      final fallback = await ManagedScript.script(
-        config.managedProps,
-        bundled: true,
-        nodeNames: config.nodes.regionNodeNames,
-      );
-      return await writeScriptedConfig(profile, fallback, managed: true);
-    } catch (e) {
-      commonPrint.error('Bundled managed script failed: $e', module: 'Script');
-      return '';
-    }
+    });
   }
 
   Future<void> validateScript(Script script, {required bool managed}) async {
