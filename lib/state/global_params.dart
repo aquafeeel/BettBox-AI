@@ -75,9 +75,14 @@ extension GlobalStateParams on GlobalState {
   Future<String> getRuntimeConfigContent({
     required ClashConfig patchConfig,
     Profile? profile,
+    bool runScript = true,
   }) async {
     return clashCore.getRuntimeConfig(
-      await buildSetupParams(patchConfig: patchConfig, profile: profile),
+      await buildSetupParams(
+        patchConfig: patchConfig,
+        profile: profile,
+        runScript: runScript,
+      ),
     );
   }
 

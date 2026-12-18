@@ -125,6 +125,7 @@ List<ToolsShortcut> getToolsShortcuts(
             }
             final content = await globalState.getRuntimeConfigContent(
               patchConfig: globalState.config.patchClashConfig,
+              runScript: false,
             );
             return (jsonDecode(jsonEncode(loadYaml(content))) as Map)
                 .cast<String, Object?>();
