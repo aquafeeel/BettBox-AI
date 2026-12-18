@@ -13,13 +13,28 @@ class _AiGuardViewState extends State<AiGuardView> {
   @override
   void initState() {
     super.initState();
-    _status = (widget.loadStatus ?? AiGuardBridge().readStatus)();
+    _status = _loadStatus();
+  }
+
+  Future<AiGuardSnapshot> _loadStatus() async {
+    try {
+      return await (widget.loadStatus ?? AiGuardBridge().readStatus)();
+    } catch (_) {
+      return const AiGuardSnapshot(availability: AiGuardAvailability.failed);
+    }
   }
 
   String _message(AiGuardSnapshot? value) {
     if (value == null) return '无法确认保护状态';
     if (value.availability != AiGuardAvailability.online) {
-      return '保护服务不可用，无法确认保护状态';
+      return switch (value.availability) {
+        AiGuardAvailability.unsupported => '当前系统暂不支持 AI 保护服务',
+        AiGuardAvailability.notInstalled => '尚未安装配套保护组件，请继续使用现有 ClaudeGuard',
+        AiGuardAvailability.timeout => '保护服务响应超时，请检查服务后重试',
+        AiGuardAvailability.invalidResponse => '保护服务返回格式异常，请核对组件版本',
+        AiGuardAvailability.failed => '读取保护状态失败，请检查服务后重试',
+        _ => '保护服务不可用，无法确认保护状态',
+      };
     }
     return value.passed ? '后台报告最近一次检查通过' : '保护尚未通过核验';
   }
@@ -50,9 +65,7 @@ class _AiGuardViewState extends State<AiGuardView> {
                   onPressed: snapshot.connectionState == ConnectionState.waiting
                       ? null
                       : () => setState(() {
-                          _status =
-                              (widget.loadStatus ??
-                              AiGuardBridge().readStatus)();
+                          _status = _loadStatus();
                         }),
                   icon: const Icon(Icons.refresh),
                   label: const Text('刷新状态'),

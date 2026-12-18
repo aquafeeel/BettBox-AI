@@ -4,6 +4,34 @@ import 'package:bett_box/ai_guard/ai_guard.dart';
 import 'package:bett_box/views/ai_guard.dart';
 
 void main() {
+  testWidgets('load exceptions are hidden and refresh can recover', (
+    tester,
+  ) async {
+    var calls = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: AiGuardView(
+            loadStatus: () async {
+              calls++;
+              if (calls == 1) throw StateError('secret');
+              return const AiGuardSnapshot(
+                availability: AiGuardAvailability.notInstalled,
+              );
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('读取保护状态失败，请检查服务后重试'), findsOneWidget);
+    expect(find.textContaining('secret'), findsNothing);
+    await tester.tap(find.text('刷新状态'));
+    await tester.pumpAndSettle();
+    expect(calls, 2);
+    expect(find.text('尚未安装配套保护组件，请继续使用现有 ClaudeGuard'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
   testWidgets('offline state remains unavailable and refresh is read only', (
     tester,
   ) async {
