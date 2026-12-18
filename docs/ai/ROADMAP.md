@@ -33,5 +33,5 @@ Agent 接口初期只读，不能撤防或修改出口。
 ## 上游与许可证
 
 基线为 appshubcc/Bettbox 的 a5944ba，保留其 GPLv3 及原作者声明。
-ClaudeGuard 后台计划复用 aquafeeel/ClaudeGuard-Bettbox 的 dedeef3。
+ClaudeGuard 后台已按 aquafeeel/ClaudeGuard-Bettbox 的 dedeef3 导入源码并接入 Debug 构建，独立命名但未安装或启动，详见 [后台构建说明](BACKEND-BUILD.md)。
 发布时保留依赖许可和对应源码，不能沿用上游签名或声称官方发行。

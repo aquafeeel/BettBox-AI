@@ -1,6 +1,6 @@
 # Windows 开发构建
 
-本说明适用于首阶段只读预览。构建产物尚未包含 ClaudeGuard CLI 和服务，不能替代现有保护安装。
+本说明适用于开发预览。可以按下述步骤包含独立命名的 CLI 与后台，但未安装服务，不能替代现有保护安装。后台来源、权限边界和测试范围见 [后台构建说明](BACKEND-BUILD.md)。
 
 ## 已验证环境
 
@@ -36,6 +36,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Helper build failed' }
 } finally { Pop-Location }
 Copy-Item services/helper/target/debug/helper.exe libclash/windows/BettboxDevHelperService.exe
+& ./services/ai_guard/build-windows.ps1
 flutter build windows --debug --no-pub
 ```
 
