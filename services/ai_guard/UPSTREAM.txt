@@ -1,0 +1,8 @@
+ClaudeGuard backend source imported for BettBox-AI
+Upstream https://github.com/aquafeeel/ClaudeGuard-Bettbox
+Commit dedeef3a5f78c8cd46e3be2c19697e191e741d71
+Original license MIT, retained in LICENSE.
+Imported paths Cargo.toml, Cargo.lock and crates/cg-{protocol,core,platform,daemon}.
+GUI, installer, build artifacts and local configuration are not imported.
+Local modifications are recorded in subsequent Git commits and docs/ai/BACKEND-BUILD.md.
+No source or binary here is an instruction to install or start the service.
