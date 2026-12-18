@@ -58,8 +58,8 @@ COMMANDS:
 
 OPTIONS:
     --recheck            With --check: trigger RecheckNow before reading snapshot
-    --pipe <NAME>        Override Named Pipe (or set CG_PIPE_NAME)
-    --data-dir <PATH>    Override WAL data dir (or set CG_DATA_DIR)
+    --pipe <NAME>        Override Named Pipe (or set BETTBOX_AI_GUARD_PIPE_NAME)
+    --data-dir <PATH>    Override WAL data dir (or set BETTBOX_AI_GUARD_DATA_DIR)
     --timeout-ms <MS>    Pipe connect timeout in milliseconds (default: 3000)
 ";
 
@@ -580,7 +580,7 @@ mod tests {
 
     fn test_pipe() -> String {
         let n = CLI_PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
-        format!(r"\\.\pipe\ClaudeGuardV4-cli-{}-{n}", std::process::id())
+        format!(r"\\.\pipe\BettBoxAIGuardV1-cli-{}-{n}", std::process::id())
     }
 
     struct SwitchableProbeRunner {
@@ -663,7 +663,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let executor = MockRecoveryExecutor::new(MockRecoveryState {
                 fail_strict_cleanup: fail_cleanup,
-                strict_egress_rules: vec!["CGStrictEgress-test".into()],
+                strict_egress_rules: vec!["BettBoxAI-StrictEgress-test".into()],
                 ..Default::default()
             });
             let output = run_offline_restore_with_env(dir.path(), &executor, None, || Ok(()));
@@ -696,7 +696,7 @@ mod tests {
     fn ordinary_wal_heal_never_clears_strict_egress() {
         let dir = tempfile::tempdir().unwrap();
         let executor = MockRecoveryExecutor::new(MockRecoveryState {
-            strict_egress_rules: vec!["CGStrictEgress-test".into()],
+            strict_egress_rules: vec!["BettBoxAI-StrictEgress-test".into()],
             ..Default::default()
         });
         let report = journal::heal_offline(&JournalStore::new(dir.path()), &executor);
@@ -817,14 +817,14 @@ mod tests {
                     step_id: 1,
                     description: "global cut".into(),
                     action: WalAction::GlobalFirewallCut {
-                        rule_name: "ClaudeGuard Cut All".into(),
+                        rule_name: "BettBoxAI-Guard Cut All".into(),
                     },
                 }],
                 BaselineState::default(),
             )
             .unwrap();
         let exec = Arc::new(MockRecoveryExecutor::new(MockRecoveryState {
-            firewall_rules: vec!["ClaudeGuard Cut All".into()],
+            firewall_rules: vec!["BettBoxAI-Guard Cut All".into()],
             ..Default::default()
         }));
 
@@ -880,7 +880,7 @@ mod tests {
             .lock()
             .unwrap()
             .firewall_rules
-            .push("ClaudeGuard Block Out (claude)".into());
+            .push("BettBoxAI-Guard Block Out (claude)".into());
 
         let online_restore =
             run_cli_with_executor(&["--restore".into()], Some(&pipe), Some(dir.path()), &*exec);

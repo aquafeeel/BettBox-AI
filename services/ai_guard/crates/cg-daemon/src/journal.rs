@@ -28,12 +28,12 @@ pub const JOURNAL_FILE: &str = "journal.json";
 pub const JOURNAL_VERSION: u32 = 4;
 
 /// Prefix required for primary firewall rules managed by ClaudeGuard.
-pub const MANAGED_RULE_PREFIX: &str = "ClaudeGuard ";
+pub const MANAGED_RULE_PREFIX: &str = "BettBoxAI-Guard ";
 
 /// Prefix required for 4-Vector Leak Shield firewall rules managed by ClaudeGuard.
-pub const MANAGED_SHIELD_RULE_PREFIX: &str = "ClaudeGuard-Shield-";
+pub const MANAGED_SHIELD_RULE_PREFIX: &str = "BettBoxAI-Guard-Shield-";
 
-/// Protected DACL applied to `%ProgramData%\ClaudeGuard` (`SYSTEM` + `Administrators` Full Access only).
+/// Protected DACL applied to `%ProgramData%\BettBoxAI-Guard` (`SYSTEM` + `Administrators` Full Access only).
 pub const DATA_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 
 static TX_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -79,7 +79,7 @@ fn is_default_programdata_claudeguard_dir(dir: &Path) -> bool {
     let Some(pd) = non_empty_env("ProgramData").or_else(|| non_empty_env("PROGRAMDATA")) else {
         return false;
     };
-    let expected = PathBuf::from(pd).join("ClaudeGuard");
+    let expected = PathBuf::from(pd).join("BettBoxAI-Guard");
     normalize_path_cmp(dir) == normalize_path_cmp(&expected)
 }
 
@@ -161,7 +161,7 @@ fn apply_protected_system_admin_dacl(dir: &Path) -> Result<(), String> {
 }
 
 /// Ensures `dir` exists, is NOT a symlink/junction reparse point, and when running as `SYSTEM`
-/// or elevated on the default `%ProgramData%\ClaudeGuard` path, applies `DATA_DIR_SDDL`.
+/// or elevated on the default `%ProgramData%\BettBoxAI-Guard` path, applies `DATA_DIR_SDDL`.
 pub fn ensure_secure_data_dir(dir: &Path) -> Result<(), String> {
     if let Ok(meta) = std::fs::symlink_metadata(dir) {
         if is_reparse_point_metadata(&meta) {
@@ -202,16 +202,16 @@ pub fn ensure_secure_data_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Resolves the ClaudeGuard daemon data directory (`%ProgramData%\ClaudeGuard` primary).
+/// Resolves the ClaudeGuard daemon data directory (`%ProgramData%\BettBoxAI-Guard` primary).
 ///
-/// Precedence: explicit override -> `CG_DATA_DIR` -> `%ProgramData%\ClaudeGuard`
-/// -> `%APPDATA%\ClaudeGuard` -> `%LOCALAPPDATA%\ClaudeGuard` -> temp dir.
+/// Precedence: explicit override -> `BETTBOX_AI_GUARD_DATA_DIR` -> `%ProgramData%\BettBoxAI-Guard`
+/// -> `%APPDATA%\BettBoxAI-Guard` -> `%LOCALAPPDATA%\BettBoxAI-Guard` -> temp dir.
 /// Never falls back to `cwd` (`AGENTS.md` #P2-7).
 pub fn resolve_data_dir(explicit: Option<&Path>) -> PathBuf {
     if let Some(dir) = explicit {
         return dir.to_path_buf();
     }
-    if let Some(env_dir) = non_empty_env("CG_DATA_DIR") {
+    if let Some(env_dir) = non_empty_env("BETTBOX_AI_GUARD_DATA_DIR") {
         return PathBuf::from(env_dir);
     }
     pick_default_data_base(
@@ -220,7 +220,7 @@ pub fn resolve_data_dir(explicit: Option<&Path>) -> PathBuf {
         non_empty_env("LOCALAPPDATA"),
         std::env::temp_dir(),
     )
-    .join("ClaudeGuard")
+    .join("BettBoxAI-Guard")
 }
 
 fn non_empty_env(name: &str) -> Option<String> {
@@ -412,7 +412,7 @@ pub enum LoadedJournal {
     Unreadable(String),
 }
 
-/// Validates that a firewall rule name belongs strictly to ClaudeGuard (`"ClaudeGuard "` or `"ClaudeGuard-Shield-"`).
+/// Validates that a firewall rule name belongs strictly to ClaudeGuard (`"BettBoxAI-Guard "` or `"BettBoxAI-Guard-Shield-"`).
 pub fn is_managed_firewall_rule(name: &str) -> bool {
     let valid_prefix = (name.starts_with(MANAGED_RULE_PREFIX)
         && name.len() > MANAGED_RULE_PREFIX.len())
@@ -421,12 +421,12 @@ pub fn is_managed_firewall_rule(name: &str) -> bool {
     valid_prefix && !name.contains(['\r', '\n', '\0'])
 }
 
-/// Returns true if `step` represents a `ClaudeGuard Lockdown (...)` firewall rule.
+/// Returns true if `step` represents a `BettBoxAI-Guard Lockdown (...)` firewall rule.
 pub fn is_lockdown_step(step: &PlannedStep) -> bool {
     matches!(
         &step.action,
         WalAction::AddFirewallRule { rule_name, .. }
-            if rule_name.starts_with("ClaudeGuard Lockdown (")
+            if rule_name.starts_with("BettBoxAI-Guard Lockdown (")
     )
 }
 
@@ -821,7 +821,7 @@ impl RecoveryExecutor for PlatformRecoveryExecutor {
     }
 
     fn list_managed_firewall_rules(&self) -> Result<Vec<String>, String> {
-        match self.driver.firewall().enumerate_rules("ClaudeGuard") {
+        match self.driver.firewall().enumerate_rules("BettBoxAI-Guard") {
             Ok(records) => Ok(records
                 .into_iter()
                 .map(|r| r.name)
@@ -1385,7 +1385,7 @@ pub(crate) mod tests {
                 step_id: 1,
                 description: "block claude outbound".into(),
                 action: WalAction::AddFirewallRule {
-                    rule_name: "ClaudeGuard Block Out (claude)".into(),
+                    rule_name: "BettBoxAI-Guard Block Out (claude)".into(),
                     program: Some(r"C:\Program Files\Claude\claude.exe".into()),
                     direction: FirewallDirection::Outbound,
                 },
@@ -1394,7 +1394,7 @@ pub(crate) mod tests {
                 step_id: 2,
                 description: "global firewall cut".into(),
                 action: WalAction::GlobalFirewallCut {
-                    rule_name: "ClaudeGuard Cut All".into(),
+                    rule_name: "BettBoxAI-Guard Cut All".into(),
                 },
             },
             PlannedStep {
@@ -1452,8 +1452,8 @@ pub(crate) mod tests {
 
         let exec = MockRecoveryExecutor::new(MockRecoveryState {
             firewall_rules: vec![
-                "ClaudeGuard Block Out (claude)".into(),
-                "ClaudeGuard Cut All".into(),
+                "BettBoxAI-Guard Block Out (claude)".into(),
+                "BettBoxAI-Guard Cut All".into(),
             ],
             disabled_nics: vec!["{6f1c2f9a-1b2c-4d5e-8f90-1234567890ab}".into()],
             current_tz: "Pacific Standard Time".into(),
@@ -1491,7 +1491,7 @@ pub(crate) mod tests {
         assert!(matches!(store.load(), LoadedJournal::Committed(_)));
 
         let exec = MockRecoveryExecutor::new(MockRecoveryState {
-            firewall_rules: vec!["ClaudeGuard Cut All".into()],
+            firewall_rules: vec!["BettBoxAI-Guard Cut All".into()],
             disabled_nics: vec!["{6f1c2f9a-1b2c-4d5e-8f90-1234567890ab}".into()],
             current_tz: "Pacific Standard Time".into(),
             ..Default::default()
@@ -1509,7 +1509,7 @@ pub(crate) mod tests {
         let store = JournalStore::new(dir.path());
         let exec = MockRecoveryExecutor::new(MockRecoveryState {
             firewall_rules: vec![
-                "ClaudeGuard Lockdown (claude)".into(),
+                "BettBoxAI-Guard Lockdown (claude)".into(),
                 "Windows Defender Core".into(), // Unmanaged rule must NEVER be touched!
             ],
             ..Default::default()
@@ -1531,7 +1531,7 @@ pub(crate) mod tests {
         std::fs::write(store.path(), "{ corrupt-json ").unwrap();
 
         let exec = MockRecoveryExecutor::new(MockRecoveryState {
-            firewall_rules: vec!["ClaudeGuard Cut All".into()],
+            firewall_rules: vec!["BettBoxAI-Guard Cut All".into()],
             ..Default::default()
         });
 
@@ -1553,7 +1553,7 @@ pub(crate) mod tests {
             .unwrap();
 
         let exec = MockRecoveryExecutor::new(MockRecoveryState {
-            firewall_rules: vec!["ClaudeGuard Cut All".into()],
+            firewall_rules: vec!["BettBoxAI-Guard Cut All".into()],
             fail_list_rules: true,
             ..Default::default()
         });
@@ -1652,8 +1652,8 @@ pub(crate) mod tests {
 
         // Simulate remove_firewall_rule failure -> rules remain -> journal MUST remain.
         let exec = MockRecoveryExecutor::new(MockRecoveryState {
-            firewall_rules: vec!["ClaudeGuard Cut All".into()],
-            fail_remove_rule: Some("ClaudeGuard Cut All".into()),
+            firewall_rules: vec!["BettBoxAI-Guard Cut All".into()],
+            fail_remove_rule: Some("BettBoxAI-Guard Cut All".into()),
             ..Default::default()
         });
         let report = heal_on_startup(&store, &exec);
@@ -1662,17 +1662,17 @@ pub(crate) mod tests {
         assert!(!report.verified);
         assert_eq!(
             report.remaining_rules,
-            vec!["ClaudeGuard Cut All".to_string()]
+            vec!["BettBoxAI-Guard Cut All".to_string()]
         );
         assert!(store.path().exists());
     }
 
     #[test]
     fn managed_rule_filter_accepts_leak_shield_prefix_and_coexisting_tx_preserves_baseline() {
-        assert!(is_managed_firewall_rule("ClaudeGuard Lockdown (claude)"));
-        assert!(is_managed_firewall_rule("ClaudeGuard-Shield-QUIC-claude-0"));
-        assert!(!is_managed_firewall_rule("ClaudeGuard-Shield-"));
-        assert!(!is_managed_firewall_rule("ClaudeGuard "));
+        assert!(is_managed_firewall_rule("BettBoxAI-Guard Lockdown (claude)"));
+        assert!(is_managed_firewall_rule("BettBoxAI-Guard-Shield-QUIC-claude-0"));
+        assert!(!is_managed_firewall_rule("BettBoxAI-Guard-Shield-"));
+        assert!(!is_managed_firewall_rule("BettBoxAI-Guard "));
         assert!(!is_managed_firewall_rule("ClaudeGuardUnrelated"));
 
         let dir = tempfile::tempdir().unwrap();
@@ -1696,7 +1696,7 @@ pub(crate) mod tests {
                     step_id: 1,
                     description: "lockdown claude".into(),
                     action: WalAction::AddFirewallRule {
-                        rule_name: "ClaudeGuard Lockdown (claude)".into(),
+                        rule_name: "BettBoxAI-Guard Lockdown (claude)".into(),
                         program: Some(r"C:\Apps\Claude\claude.exe".into()),
                         direction: FirewallDirection::Outbound,
                     },
@@ -1717,7 +1717,7 @@ pub(crate) mod tests {
                     step_id: 1,
                     description: "quarantine claude".into(),
                     action: WalAction::AddFirewallRule {
-                        rule_name: "ClaudeGuard Block Out (claude)".into(),
+                        rule_name: "BettBoxAI-Guard Block Out (claude)".into(),
                         program: Some(r"C:\Apps\Claude\claude.exe".into()),
                         direction: FirewallDirection::Outbound,
                     },

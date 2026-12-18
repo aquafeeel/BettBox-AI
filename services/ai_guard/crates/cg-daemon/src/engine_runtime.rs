@@ -2181,7 +2181,7 @@ impl RealEngineActor {
                     .is_empty()
             });
             if has_any_installed_exes || self.engine.config.strict_static_protection_active() {
-                match self.driver.firewall().enumerate_rules("ClaudeGuard Block") {
+                match self.driver.firewall().enumerate_rules("BettBoxAI-Guard Block") {
                     Ok(rules) => {
                         let active = rules.iter().filter(|r| r.enabled).count();
                         app_isolation_intact = active > 0;
@@ -3227,7 +3227,7 @@ impl RealEngineActor {
                 let fw_rules = self
                     .driver
                     .firewall()
-                    .enumerate_rules("ClaudeGuard")
+                    .enumerate_rules("BettBoxAI-Guard")
                     .unwrap_or_default();
                 self.cached_agents = build_agent_statuses(
                     &self.engine.config,
@@ -5215,9 +5215,9 @@ pub fn build_agent_statuses(
             .iter()
             .map(|p| p.to_string_lossy().to_string())
             .collect();
-        let rule_prefix_out = format!("ClaudeGuard Block Out ({})", a.id);
-        let rule_prefix_in = format!("ClaudeGuard Block In ({})", a.id);
-        let rule_prefix_lock = format!("ClaudeGuard Lockdown ({})", a.id);
+        let rule_prefix_out = format!("BettBoxAI-Guard Block Out ({})", a.id);
+        let rule_prefix_in = format!("BettBoxAI-Guard Block In ({})", a.id);
+        let rule_prefix_lock = format!("BettBoxAI-Guard Lockdown ({})", a.id);
         let fw_count = fw_rules
             .iter()
             .filter(|r| {
@@ -5558,7 +5558,7 @@ impl BackgroundMonitorHandle {
                             process_scanner.cached_snapshot()
                         };
                         let (fw_rules, fw_query_ok) =
-                            match driver.firewall().enumerate_rules("ClaudeGuard") {
+                            match driver.firewall().enumerate_rules("BettBoxAI-Guard") {
                                 Ok(rules) => (rules, true),
                                 Err(PlatformError::Unsupported { .. }) => (Vec::new(), false),
                                 Err(_) => (Vec::new(), false),
@@ -6505,7 +6505,7 @@ mod tests {
         );
         assert!(!driver
             .fw
-            .enumerate_rules("ClaudeGuard Block")
+            .enumerate_rules("BettBoxAI-Guard Block")
             .unwrap()
             .is_empty());
         assert_eq!(driver.fw.strict_removes.load(Ordering::Acquire), 0);
@@ -6524,7 +6524,7 @@ mod tests {
         actor.run_flow_a_app_release("strict-failed-release", actor.engine.runtime_epoch, now);
         assert!(!driver
             .fw
-            .enumerate_rules("ClaudeGuard Block")
+            .enumerate_rules("BettBoxAI-Guard Block")
             .unwrap()
             .is_empty());
         assert!(driver.fw.strict.lock().unwrap().is_some());
@@ -6537,7 +6537,7 @@ mod tests {
         );
         assert!(!driver
             .fw
-            .enumerate_rules("ClaudeGuard Block")
+            .enumerate_rules("BettBoxAI-Guard Block")
             .unwrap()
             .is_empty());
         assert_eq!(driver.fw.strict_removes.load(Ordering::Acquire), 0);
@@ -6597,7 +6597,7 @@ mod tests {
             driver.fw.strict.lock().unwrap().is_some(),
             "persistent strict rules must exist before the first probe"
         );
-        let rules = driver.fw.enumerate_rules("ClaudeGuard Block").unwrap();
+        let rules = driver.fw.enumerate_rules("BettBoxAI-Guard Block").unwrap();
         for spec in firewall_com::agent_quarantine_specs(
             "claude",
             &driver.discover_agent_exes("claude").unwrap(),
@@ -6628,7 +6628,7 @@ mod tests {
         assert_eq!(coord.snapshot().protection, ProtectionState::Monitoring);
         assert!(driver
             .fw
-            .enumerate_rules("ClaudeGuard Block")
+            .enumerate_rules("BettBoxAI-Guard Block")
             .unwrap()
             .is_empty());
         assert!(
@@ -6743,7 +6743,7 @@ mod tests {
         let tripped_snap = coord.snapshot();
         assert_eq!(tripped_snap.protection, ProtectionState::Quarantined);
         assert!(tripped_snap.tripped.is_some());
-        assert!(!driver.fw.enumerate_rules("ClaudeGuard").unwrap().is_empty());
+        assert!(!driver.fw.enumerate_rules("BettBoxAI-Guard").unwrap().is_empty());
         assert!(JournalStore::new(dir.path()).path().exists());
 
         // CheckLaunchGate must refuse launch while quarantined/failing.
@@ -6772,7 +6772,7 @@ mod tests {
         let recovered = coord.snapshot();
         assert_eq!(recovered.protection, ProtectionState::Monitoring);
         assert!(recovered.tripped.is_none());
-        assert!(driver.fw.enumerate_rules("ClaudeGuard").unwrap().is_empty());
+        assert!(driver.fw.enumerate_rules("BettBoxAI-Guard").unwrap().is_empty());
         assert!(!JournalStore::new(dir.path()).path().exists());
 
         match coord.dispatch(PipeRequest::CheckLaunchGate {
@@ -8316,7 +8316,7 @@ mod tests {
         // ClaudeGuard itself preserves phase even if telemetry incoming has None installed_version.
         let mut cg_slot = ComponentUpdateStatus {
             id: "claudeguard".into(),
-            name: "ClaudeGuard".into(),
+            name: "BettBoxAI-Guard".into(),
             ..ComponentUpdateStatus::default()
         };
         cg_slot.installed_version = Some("4.0.0".into());
@@ -8327,7 +8327,7 @@ mod tests {
             &mut cg_slot,
             ComponentUpdateStatus {
                 id: "claudeguard".into(),
-                name: "ClaudeGuard".into(),
+                name: "BettBoxAI-Guard".into(),
                 ..ComponentUpdateStatus::default()
             },
         );
@@ -8706,7 +8706,7 @@ mod tests {
             query: None,
         });
 
-        let rules_after_msix = driver.fw.enumerate_rules("ClaudeGuard Block").unwrap();
+        let rules_after_msix = driver.fw.enumerate_rules("BettBoxAI-Guard Block").unwrap();
         assert!(
             rules_after_msix
                 .iter()
@@ -8742,7 +8742,7 @@ mod tests {
         assert!(
             driver
                 .fw
-                .enumerate_rules("ClaudeGuard Block")
+                .enumerate_rules("BettBoxAI-Guard Block")
                 .unwrap()
                 .is_empty(),
             "Flow A must release ALL KNOWN_GUI_AGENT_IDS including agents unchecked while tripped"
@@ -8949,7 +8949,7 @@ mod tests {
         assert_eq!(killed_gui, vec!["claude".to_string()]);
         let rules = driver
             .firewall()
-            .enumerate_rules("ClaudeGuard")
+            .enumerate_rules("BettBoxAI-Guard")
             .expect("enumerate rules");
         assert!(
             rules

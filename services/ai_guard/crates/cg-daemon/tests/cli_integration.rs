@@ -15,7 +15,7 @@ static INT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn unique_pipe() -> String {
     let n = INT_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!(r"\\.\pipe\ClaudeGuardV4-int-{}-{n}", std::process::id())
+    format!(r"\\.\pipe\BettBoxAIGuardV1-int-{}-{n}", std::process::id())
 }
 
 struct ChildGuard(Child);
@@ -28,6 +28,7 @@ impl Drop for ChildGuard {
 }
 
 #[test]
+#[ignore = "Runs live firewall recovery. Use a disposable Windows VM with explicit --ignored."]
 fn real_daemon_console_and_cli_binaries_roundtrip() {
     let cli_bin = env!("CARGO_BIN_EXE_claudeguard-cli");
     let daemon_bin = env!("CARGO_BIN_EXE_claudeguard-daemon");
@@ -45,7 +46,7 @@ fn real_daemon_console_and_cli_binaries_roundtrip() {
                 step_id: 1,
                 description: "crash residue".into(),
                 action: WalAction::AddFirewallRule {
-                    rule_name: "ClaudeGuard Block Out (claude)".into(),
+                    rule_name: "BettBoxAI-Guard Block Out (claude)".into(),
                     program: None,
                     direction: FirewallDirection::Outbound,
                 },
@@ -146,6 +147,7 @@ fn real_daemon_console_and_cli_binaries_roundtrip() {
 }
 
 #[test]
+#[ignore = "Runs live firewall recovery. Use a disposable Windows VM with explicit --ignored."]
 fn real_cli_restore_falls_back_to_offline_wal_when_daemon_absent() {
     let cli_bin = env!("CARGO_BIN_EXE_claudeguard-cli");
     let dir = tempfile::tempdir().unwrap();
@@ -160,7 +162,7 @@ fn real_cli_restore_falls_back_to_offline_wal_when_daemon_absent() {
                 step_id: 1,
                 description: "offline crash cut".into(),
                 action: WalAction::GlobalFirewallCut {
-                    rule_name: "ClaudeGuard Cut All".into(),
+                    rule_name: "BettBoxAI-Guard Cut All".into(),
                 },
             }],
             BaselineState::default(),

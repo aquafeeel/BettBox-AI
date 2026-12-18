@@ -1,4 +1,4 @@
-//! Windows Service (`ClaudeGuardService`) host, SCM installer helpers, and `--console` mode.
+//! Windows Service (`BettBoxAIGuardService`) host, SCM installer helpers, and `--console` mode.
 //!
 //! Runs `claudeguard-daemon.exe` as an auto-start `LocalSystem` Windows Service via
 //! `StartServiceCtrlDispatcherW` / `RegisterServiceCtrlHandlerExW` / `SetServiceStatus`,
@@ -15,11 +15,11 @@ use crate::ipc_pipe::PipeServer;
 use crate::journal::{HealReport, RecoveryExecutor};
 use cg_platform::PlatformDriver;
 
-/// Windows Service internal name (`ClaudeGuardService`).
-pub const SERVICE_NAME: &str = "ClaudeGuardService";
+/// Windows Service internal name (`BettBoxAIGuardService`).
+pub const SERVICE_NAME: &str = "BettBoxAIGuardService";
 
 /// Human-readable display name shown in `services.msc`.
-pub const SERVICE_DISPLAY_NAME: &str = "ClaudeGuard Daemon Service";
+pub const SERVICE_DISPLAY_NAME: &str = "BettBox-AI Guard Service";
 
 /// Service description registered in SCM.
 pub const SERVICE_DESCRIPTION: &str =
@@ -30,9 +30,9 @@ pub const SERVICE_DESCRIPTION: &str =
 #[serde(rename_all = "snake_case")]
 pub enum StopBehavior {
     /// Run graceful Flow B network/firewall restoration and verify 0 rules before stopping.
-    #[default]
     RunFlowBCleanup,
     /// Preserve active isolation and WAL journal on disk so next boot `heal_on_startup` handles recovery fail-closed.
+    #[default]
     PreserveFailClosed,
 }
 
@@ -46,7 +46,7 @@ pub struct ShutdownPolicy {
 impl Default for ShutdownPolicy {
     fn default() -> Self {
         Self {
-            on_stop: StopBehavior::RunFlowBCleanup,
+            on_stop: StopBehavior::PreserveFailClosed,
             on_shutdown: StopBehavior::PreserveFailClosed,
         }
     }
@@ -586,7 +586,7 @@ mod win_service {
         })
     }
 
-    /// Installs or updates `ClaudeGuardService` (`LocalSystem`, `SERVICE_AUTO_START`) and optionally starts it.
+    /// Installs or updates `BettBoxAIGuardService` (`LocalSystem`, `SERVICE_AUTO_START`) and optionally starts it.
     pub fn install_service(
         exe_path: &Path,
         start_now: bool,
@@ -706,7 +706,7 @@ mod win_service {
         })
     }
 
-    /// Stops (if running) and deletes `ClaudeGuardService` from SCM (idempotent if absent).
+    /// Stops (if running) and deletes `BettBoxAIGuardService` from SCM (idempotent if absent).
     pub fn uninstall_service() -> Result<bool, String> {
         let svc_name_w = to_wide_null(SERVICE_NAME);
         let scm = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS) }
@@ -738,7 +738,7 @@ mod win_service {
         Ok(true)
     }
 
-    /// Queries the current status of `ClaudeGuardService` from SCM without requiring admin rights.
+    /// Queries the current status of `BettBoxAIGuardService` from SCM without requiring admin rights.
     pub fn query_service_status() -> Result<ServiceState, String> {
         let svc_name_w = to_wide_null(SERVICE_NAME);
         let scm = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
@@ -837,7 +837,7 @@ mod tests {
 
     fn test_pipe() -> String {
         let n = SVC_TEST_PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
-        format!(r"\\.\pipe\ClaudeGuardV4-svc-{}-{n}", std::process::id())
+        format!(r"\\.\pipe\BettBoxAIGuardV1-svc-{}-{n}", std::process::id())
     }
 
     #[test]
@@ -891,7 +891,7 @@ mod tests {
                     step_id: 1,
                     description: "leftover lockdown".into(),
                     action: WalAction::AddFirewallRule {
-                        rule_name: "ClaudeGuard Lockdown (claude)".into(),
+                        rule_name: "BettBoxAI-Guard Lockdown (claude)".into(),
                         program: None,
                         direction: FirewallDirection::Outbound,
                     },
@@ -901,7 +901,7 @@ mod tests {
             .unwrap();
 
         let exec = Arc::new(MockRecoveryExecutor::new(MockRecoveryState {
-            firewall_rules: vec!["ClaudeGuard Lockdown (claude)".into()],
+            firewall_rules: vec!["BettBoxAI-Guard Lockdown (claude)".into()],
             ..Default::default()
         }));
         let driver: Arc<dyn PlatformDriver> = Arc::new(UnsupportedPlatformDriver::default());
@@ -939,7 +939,7 @@ mod tests {
                     step_id: 1,
                     description: "active cut".into(),
                     action: WalAction::GlobalFirewallCut {
-                        rule_name: "ClaudeGuard Cut All".into(),
+                        rule_name: "BettBoxAI-Guard Cut All".into(),
                     },
                 }],
                 BaselineState::default(),
@@ -949,7 +949,7 @@ mod tests {
             .lock()
             .unwrap()
             .firewall_rules
-            .push("ClaudeGuard Cut All".into());
+            .push("BettBoxAI-Guard Cut All".into());
 
         runtime
             .shutdown_graceful(StopBehavior::PreserveFailClosed)
@@ -972,7 +972,7 @@ mod tests {
             .lock()
             .unwrap()
             .firewall_rules
-            .push("ClaudeGuard Block Out (claude)".into());
+            .push("BettBoxAI-Guard Block Out (claude)".into());
         runtime2
             .shutdown_graceful(StopBehavior::RunFlowBCleanup)
             .unwrap();

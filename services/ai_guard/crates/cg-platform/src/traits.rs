@@ -153,7 +153,7 @@ pub const FW_PROFILE_ALL: i32 = 0x7FFF_FFFF;
 #[serde(rename_all = "camelCase")]
 pub struct FirewallRuleSpec {
     pub name: String,
-    /// `None` means apply to all programs (used by `ClaudeGuard Cut All`).
+    /// `None` means apply to all programs (used by `BettBoxAI-Guard Cut All`).
     pub program: Option<PathBuf>,
     pub direction: RuleDirection,
     pub action: RuleAction,
@@ -189,7 +189,7 @@ impl FirewallRuleSpec {
         }
     }
 
-    /// Global outbound block rule across all programs and profiles (`ClaudeGuard Cut All`).
+    /// Global outbound block rule across all programs and profiles (`BettBoxAI-Guard Cut All`).
     pub fn global_block_out(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
@@ -706,7 +706,7 @@ mod tests {
             .is_unsupported());
         assert!(drv
             .firewall()
-            .enumerate_rules("ClaudeGuard")
+            .enumerate_rules("BettBoxAI-Guard")
             .unwrap_err()
             .is_unsupported());
         assert!(drv

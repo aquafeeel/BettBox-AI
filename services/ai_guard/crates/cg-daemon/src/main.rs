@@ -1,6 +1,6 @@
 //! `claudeguard-daemon.exe` binary entrypoint.
 //!
-//! - Default (no mode flag): enters Win32 `StartServiceCtrlDispatcherW` as `ClaudeGuardService`.
+//! - Default (no mode flag): enters Win32 `StartServiceCtrlDispatcherW` as `BettBoxAIGuardService`.
 //! - `--console`: runs in foreground console mode for development and integration testing.
 //! - `--install-service` / `--uninstall-service` / `--service-status`: SCM management helpers.
 
@@ -30,18 +30,18 @@ USAGE:
     claudeguard-daemon [MODE] [OPTIONS]
 
 MODES:
-    (default)              Run as Windows Service ClaudeGuardService via SCM
+    (default)              Run as Windows Service BettBoxAIGuardService via SCM
     --console              Run in foreground console mode
-    --install-service      Register ClaudeGuardService (LocalSystem, auto-start)
-    --uninstall-service    Stop and remove ClaudeGuardService
+    --install-service      Register BettBoxAIGuardService (LocalSystem, auto-start)
+    --uninstall-service    Stop and remove BettBoxAIGuardService
     --service-status       Query SCM service state (JSON)
     --version              Print version
     --help, -h             Print this help
 
 OPTIONS:
     --start                With --install-service: start the service immediately
-    --pipe <NAME>          Override Named Pipe (or set CG_PIPE_NAME)
-    --data-dir <PATH>      Override WAL data dir (or set CG_DATA_DIR)
+    --pipe <NAME>          Override Named Pipe (or set BETTBOX_AI_GUARD_PIPE_NAME)
+    --data-dir <PATH>      Override WAL data dir (or set BETTBOX_AI_GUARD_DATA_DIR)
     --shutdown-policy <P>  Service shutdown policy: restore | preserve (default: preserve)
 ";
 

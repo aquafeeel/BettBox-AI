@@ -12,7 +12,7 @@ use std::fmt;
 use std::io::{Read, Write};
 
 /// Default Windows Named Pipe path for daemon <-> GUI/CLI IPC.
-pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\ClaudeGuardV4";
+pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\BettBoxAIGuardV1";
 
 /// Maximum frame payload size (4 MiB).
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;

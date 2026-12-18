@@ -1,7 +1,7 @@
 //! Native Windows OS-level 4-Vector Leak Shield (`INetFwPolicy2` / `INetFwRule`).
 //!
 //! Blocks non-proxied side-channel leaks for guarded AI executables using dedicated
-//! `ClaudeGuard-Shield-*` outbound firewall rules (cleanly separated from Quarantine/Lockdown
+//! `BettBoxAI-Guard-Shield-*` outbound firewall rules (cleanly separated from Quarantine/Lockdown
 //! rules and removed automatically on Flow B disarm / uninstall):
 //! 1. **QUIC / HTTP3 (`UDP:443`)**: Prevents Electron/Chromium AI clients from bypassing HTTP
 //!    proxies via UDP QUIC connections.
@@ -19,7 +19,7 @@ use cg_protocol::LeakShieldStatus;
 use crate::traits::PlatformResult;
 
 /// Distinct rule name prefix managed exclusively by the Leak Shield.
-pub const SHIELD_RULE_PREFIX: &str = "ClaudeGuard-Shield-";
+pub const SHIELD_RULE_PREFIX: &str = "BettBoxAI-Guard-Shield-";
 
 const PUBLIC_DOH_REMOTES: &str = concat!(
     "1.1.1.1,1.0.0.1,8.8.8.8,8.8.4.4,9.9.9.9,149.112.112.112,",
@@ -131,12 +131,12 @@ fn summarize_shield(
     )
 }
 
-/// Synchronizes Windows Firewall `ClaudeGuard-Shield-*` rules to match desired vectors.
+/// Synchronizes Windows Firewall `BettBoxAI-Guard-Shield-*` rules to match desired vectors.
 ///
 /// Fail-closed invariant:
 /// - Propagates `?` (`map_win_err`) on EVERY `rule.Set*` COM call BEFORE `rules.Add(&rule)` so an
 ///   invalid `ApplicationName` can NEVER create a wildcard OS-wide block rule.
-/// - Adds all desired shield rules BEFORE removing pre-existing `ClaudeGuard-Shield-*` COM instances
+/// - Adds all desired shield rules BEFORE removing pre-existing `BettBoxAI-Guard-Shield-*` COM instances
 ///   so mid-sync errors never fail open.
 #[cfg(windows)]
 pub fn sync_leak_shield(
@@ -246,7 +246,7 @@ pub fn sync_leak_shield(
     })
 }
 
-/// Removes every `ClaudeGuard-Shield-*` rule from Windows Firewall.
+/// Removes every `BettBoxAI-Guard-Shield-*` rule from Windows Firewall.
 #[cfg(windows)]
 pub fn clear_leak_shield() -> PlatformResult<usize> {
     use windows::Win32::NetworkManagement::WindowsFirewall::{INetFwPolicy2, NetFwPolicy2};
@@ -268,7 +268,7 @@ pub fn clear_leak_shield() -> PlatformResult<usize> {
     Ok(remove_shield_rules_with_collection(&rules))
 }
 
-/// Read-only inspection of currently active `ClaudeGuard-Shield-*` firewall rules.
+/// Read-only inspection of currently active `BettBoxAI-Guard-Shield-*` firewall rules.
 #[cfg(windows)]
 pub fn inspect_leak_shield() -> LeakShieldStatus {
     let eng = crate::firewall_com::ComFirewallEngine::new();

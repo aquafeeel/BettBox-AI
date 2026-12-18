@@ -8,7 +8,7 @@
 //!   the registry key is absent or empty (R05).
 //! - `antigravity` discovers user installs across `%LOCALAPPDATA%`, `%USERPROFILE%`, and
 //!   `C:\Users\*\AppData\Local\Programs\{antigravity, Antigravity IDE}` (so `LocalSystem`
-//!   `ClaudeGuardService` never misses per-user installs) and scans up to `max_depth = 5`
+//!   `BettBoxAIGuardService` never misses per-user installs) and scans up to `max_depth = 5`
 //!   (putting `Antigravity.exe` / `Antigravity IDE.exe` first for Safe Launch while covering
 //!   `resources\bin\language_server.exe`, `webm_encoder.exe`, `elevate.exe`, `agy.exe`, etc.
 //!   in COM Firewall rules, excluding uninstallers).

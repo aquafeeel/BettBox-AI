@@ -1,4 +1,4 @@
-//! Secure Windows Named Pipe IPC server and client (`\\.\pipe\ClaudeGuardV4`).
+//! Secure Windows Named Pipe IPC server and client (`\\.\pipe\BettBoxAIGuardV1`).
 //!
 //! Security model:
 //! - Constructs Win32 `SECURITY_ATTRIBUTES` from SDDL
@@ -19,7 +19,7 @@ use crate::protocol::{
     MAX_FRAME_BYTES,
 };
 
-/// Default SDDL ACL for `\\.\pipe\ClaudeGuardV4`:
+/// Default SDDL ACL for `\\.\pipe\BettBoxAIGuardV1`:
 /// - `SY` (LocalSystem): Generic All
 /// - `BA` (Builtin Administrators): Generic All
 /// - `AU` (Authenticated Users / interactive desktop user): Generic Read + Generic Write
@@ -67,12 +67,12 @@ pub fn normalize_pipe_name(raw: &str) -> String {
     format!(r"\\.\pipe\{clean}")
 }
 
-/// Resolves the Named Pipe endpoint from explicit override, `CG_PIPE_NAME`, or default.
+/// Resolves the Named Pipe endpoint from explicit override, `BETTBOX_AI_GUARD_PIPE_NAME`, or default.
 pub fn resolve_pipe_name(explicit: Option<&str>) -> String {
     if let Some(name) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         return normalize_pipe_name(name);
     }
-    if let Ok(env_name) = std::env::var("CG_PIPE_NAME") {
+    if let Ok(env_name) = std::env::var("BETTBOX_AI_GUARD_PIPE_NAME") {
         let trimmed = env_name.trim();
         if !trimmed.is_empty() {
             return normalize_pipe_name(trimmed);
@@ -1213,7 +1213,7 @@ mod tests {
 
     fn unique_test_pipe() -> String {
         let n = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
-        format!(r"\\.\pipe\ClaudeGuardV4-test-{}-{n}", std::process::id())
+        format!(r"\\.\pipe\BettBoxAIGuardV1-test-{}-{n}", std::process::id())
     }
 
     struct MockPipeActor {

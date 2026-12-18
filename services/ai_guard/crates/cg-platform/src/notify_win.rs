@@ -1,13 +1,13 @@
 //! Native Windows WinRT Toast notifications (`ToastNotificationManager` + `XmlDocument`).
 //!
 //! Zero `powershell.exe` spawning: invokes WinRT APIs directly from Rust and idempotently
-//! ensures `HKCU\Software\Classes\AppUserModelId\ClaudeGuard` exists so Windows never silently
+//! ensures `HKCU\Software\Classes\AppUserModelId\BettBoxAI-Guard` exists so Windows never silently
 //! drops notifications.
 
 use crate::traits::{PlatformError, PlatformResult};
 
 /// Registered Application User Model ID for ClaudeGuard toast notifications.
-pub const AUMID: &str = "ClaudeGuard";
+pub const AUMID: &str = "BettBoxAI-Guard";
 
 /// Registry path under `HKEY_CURRENT_USER` for AUMID registration.
 pub fn aumid_key_path() -> String {
@@ -45,7 +45,7 @@ pub fn ensure_identity() -> PlatformResult<()> {
     let exe = std::env::current_exe()
         .map(|p| p.to_string_lossy().to_string())
         .map_err(|e| PlatformError::Io(format!("current_exe failed: {e}")))?;
-    ensure_identity_with_icon("ClaudeGuard", &exe)
+    ensure_identity_with_icon("BettBoxAI-Guard", &exe)
 }
 
 #[cfg(windows)]
@@ -131,9 +131,9 @@ mod tests {
     fn aumid_key_path_matches_windows_app_id() {
         assert_eq!(
             aumid_key_path(),
-            r"Software\Classes\AppUserModelId\ClaudeGuard"
+            r"Software\Classes\AppUserModelId\BettBoxAI-Guard"
         );
-        assert_eq!(AUMID, "ClaudeGuard");
+        assert_eq!(AUMID, "BettBoxAI-Guard");
     }
 
     #[cfg(windows)]

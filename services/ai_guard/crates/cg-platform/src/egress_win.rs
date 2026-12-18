@@ -9,7 +9,7 @@ use crate::traits::{PlatformError, PlatformResult};
 #[cfg(any(windows, test))]
 use std::path::{Path, PathBuf};
 
-pub const STRICT_EGRESS_RULE_PREFIX: &str = "CGStrictEgress-";
+pub const STRICT_EGRESS_RULE_PREFIX: &str = "BettBoxAI-StrictEgress-";
 pub const LOOPBACK_LIMITATION: &str =
     "Windows Firewall COM 无法隔离本机回环服务，其他本地代理属于信任边界之外";
 
