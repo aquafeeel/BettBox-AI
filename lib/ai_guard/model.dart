@@ -85,6 +85,7 @@ class AiGuardSnapshot {
   factory AiGuardSnapshot.fromCheckJson(
     Map<String, Object?> json, {
     required int exitCode,
+    DateTime? now,
   }) {
     if (json['daemon_online'] is! bool || json['passed'] is! bool) {
       return const AiGuardSnapshot(
@@ -101,6 +102,15 @@ class AiGuardSnapshot {
     final checkedAt = rawTime is int && rawTime > 0 && rawTime < 8640000000000
         ? DateTime.fromMillisecondsSinceEpoch(rawTime * 1000, isUtc: true)
         : null;
+    final age = checkedAt == null
+        ? null
+        : (now ?? DateTime.now()).toUtc().difference(checkedAt);
+    final fresh =
+        age != null && !age.isNegative && age <= const Duration(seconds: 60);
+    final version = json['version'];
+    final compatible =
+        version is String &&
+        RegExp(r'^4\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$').hasMatch(version);
     final rawTargets = json['targets'];
     final targets = <AiGuardTarget>[];
     var validTargets = rawTargets is List && rawTargets.length <= 128;
@@ -140,7 +150,8 @@ class AiGuardSnapshot {
         lifecycle == AiGuardLifecycle.armed &&
         protection == AiGuardProtection.monitoring &&
         (access == AiGuardAccess.tun || access == AiGuardAccess.systemProxy) &&
-        checkedAt != null &&
+        fresh &&
+        compatible &&
         json.containsKey('tripped') &&
         json['tripped'] == null &&
         validTargets &&

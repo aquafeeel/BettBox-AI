@@ -12,7 +12,7 @@ Map<String, Object?> passingJson() => {
   'lifecycle': 'armed',
   'protection': 'monitoring',
   'access_level': 'tun',
-  'checked_at': 1797600000,
+  'checked_at': DateTime.now().millisecondsSinceEpoch ~/ 1000,
   'tripped': null,
   'last_error': '',
   'targets': [
@@ -22,6 +22,28 @@ Map<String, Object?> passingJson() => {
 
 void main() {
   group('CLI projection', () {
+    test('rejects stale, future and unsupported version snapshots', () {
+      final now = DateTime.utc(2026, 12, 18, 12);
+      final seconds = now.millisecondsSinceEpoch ~/ 1000;
+      for (final age in [0, 60, 61, -1]) {
+        final state = AiGuardSnapshot.fromCheckJson(
+          {...passingJson(), 'checked_at': seconds - age},
+          exitCode: 0,
+          now: now,
+        );
+        expect(state.passed, age >= 0 && age <= 60);
+      }
+      for (final version in [null, '', '5.0.0', '4.0', '4.01.0', 4]) {
+        expect(
+          AiGuardSnapshot.fromCheckJson(
+            {...passingJson(), 'version': version, 'checked_at': seconds},
+            exitCode: 0,
+            now: now,
+          ).passed,
+          isFalse,
+        );
+      }
+    });
     test('matches snake_case envelope and safe target fields', () {
       final json = passingJson();
       (json['targets']! as List<Object?>).add({
@@ -35,7 +57,10 @@ void main() {
       });
       final state = AiGuardSnapshot.fromCheckJson(json, exitCode: 0);
       expect(state.passed, isTrue);
-      expect(state.checkedAt, DateTime.utc(2026, 12, 18, 13, 20));
+      expect(
+        state.checkedAt!.millisecondsSinceEpoch ~/ 1000,
+        json['checked_at'],
+      );
       expect(state.targets.first.name, 'Claude');
       expect(state.targets.first.country, 'US');
       expect(state.targets.last.id, 'custom-2');
