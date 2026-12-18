@@ -2,7 +2,7 @@
 
 基于 Bettbox 的 Windows AI 应用保护专版，当前尚无可替代现有安装的正式版本。
 
-[实施计划](docs/ai/ROADMAP.md) · [当前状态](memory/current-state.md) · [恢复约定](rules.md)
+[实施计划](docs/ai/ROADMAP.md) · [验收清单](docs/ai/ACCEPTANCE.md) · [Windows 开发构建](docs/ai/BUILD-WINDOWS.md) · [当前状态](memory/current-state.md) · [恢复约定](rules.md)
 
 ---
 
