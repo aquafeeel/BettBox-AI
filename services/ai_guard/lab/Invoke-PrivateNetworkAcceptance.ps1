@@ -41,6 +41,7 @@ try {
         Invoke-Command -Session $pair[0] -ArgumentList $pair[1] -ScriptBlock {
             param($expected)
             if ($env:COMPUTERNAME -ne $expected) { throw 'Unexpected guest computer name' }
+            Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned -Force
         }
     }
     foreach ($name in $protectedVM, $receiverVM) {
@@ -82,6 +83,7 @@ try {
     }
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'lab-receiver.ps1') -Destination "$receiverRoot\receiver.ps1" -ToSession $receiverSession
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'lab-proxy.ps1') -Destination "$protectedRoot\Tools\lab-proxy.ps1" -ToSession $protectedSession
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Invoke-LabProcess.ps1') -Destination "$protectedRoot\Tools\Invoke-LabProcess.ps1" -ToSession $protectedSession
     Copy-Item -LiteralPath $FirewallTestBinary -Destination "$protectedRoot\Tools\vm_strict_egress.exe" -ToSession $protectedSession
     Invoke-Command -Session $receiverSession -ArgumentList $receiverRoot, $runId -ScriptBlock {
         param($root, $id)
@@ -99,6 +101,7 @@ try {
         param($root, $id)
         $ErrorActionPreference = 'Stop'
         $evidence = "$root\Evidence\$id"
+        . "$root\Tools\Invoke-LabProcess.ps1"
         $protected = "$root\Tools\ProtectedProbe.exe"
         $other = "$root\Tools\UnprotectedProbe.exe"
         function Invoke-LabProbe([string]$Program, [string]$Label, [bool]$Proxy) {
@@ -106,10 +109,8 @@ try {
             if ($Proxy) { $arguments += @('--proxy', 'http://127.0.0.1:7890', '--noproxy', 'localhost') }
             else { $arguments += @('--noproxy', '*') }
             $arguments += "http://192.0.2.20:18765/$Label"
-            $process = Start-Process -FilePath $Program -ArgumentList $arguments -PassThru -WindowStyle Hidden -RedirectStandardOutput "$evidence\$Label.out" -RedirectStandardError "$evidence\$Label.err"
-            if (-not $process.WaitForExit(7000)) { Stop-Process -Id $process.Id -Force; throw "Probe timed out: $Label" }
-            $body = Get-Content -LiteralPath "$evidence\$Label.out" -Encoding UTF8 -Raw
-            [pscustomobject]@{ Label = $Label; Exit = $process.ExitCode; Body = [string]$body; Proxy = $Proxy }
+            $process = Invoke-BettBoxLabProcess -FilePath $Program -ArgumentList $arguments -TimeoutMilliseconds 7000 -OutputFile "$evidence\$Label.out" -ErrorFile "$evidence\$Label.err"
+            [pscustomobject]@{ Label = $Label; Exit = $process.ExitCode; Body = $process.Stdout; Proxy = $Proxy }
         }
         $baseline = @(
             (Invoke-LabProbe $protected 'baseline-protected-direct' $false),
@@ -118,8 +119,7 @@ try {
         )
         if (@($baseline | Where-Object Exit -ne 0).Count) { throw 'Private network baseline failed' }
         $env:BETTBOX_AI_DISPOSABLE_VM = 'BettBox-AI-Test-Pro'
-        $installer = Start-Process -FilePath "$root\Tools\vm_strict_egress.exe" -ArgumentList '--ignored', '--test-threads=1', '--nocapture' -PassThru -WindowStyle Hidden -RedirectStandardOutput "$evidence\strict-rule-test.out" -RedirectStandardError "$evidence\strict-rule-test.err"
-        if (-not $installer.WaitForExit(30000)) { Stop-Process -Id $installer.Id -Force; throw 'Rule installation timed out' }
+        $installer = Invoke-BettBoxLabProcess -FilePath "$root\Tools\vm_strict_egress.exe" -ArgumentList '--ignored', '--test-threads=1', '--nocapture' -TimeoutMilliseconds 30000 -OutputFile "$evidence\strict-rule-test.out" -ErrorFile "$evidence\strict-rule-test.err"
         if ($installer.ExitCode -ne 0) { throw 'Product firewall installation or readback failed. Inspect strict-rule-test logs.' }
         $healthy = Invoke-LabProbe $protected 'healthy-protected-proxy' $true
         $direct = Invoke-LabProbe $protected 'healthy-protected-direct-attempt' $false

@@ -42,8 +42,25 @@ flutter build windows --debug --no-pub
 
 输出目录为 `build/windows/x64/runner/Debug`。必须保留完整目录，单独复制 EXE 无法运行。
 
+Debug 界面和部分原生插件依赖 `MSVCP140D.dll`、`VCRUNTIME140D.dll` 和 `ucrtbased.dll` 等调试运行库。干净 Windows 来宾通常没有这些文件，复制 Debug 目录可能无法启动。后台的静态运行库处理不覆盖 Flutter 界面和插件。
+
+### 隔离来宾的 Profile 界面
+
+需要在未安装开发工具的来宾查看界面时，可使用 Profile 构建。以下文件来自前面的本地开发构建，只用于隔离测试。
+
+```powershell
+Copy-Item libclash/windows/BettboxDevCore.exe libclash/windows/BettboxCore.exe
+Copy-Item libclash/windows/BettboxDevHelperService.exe libclash/windows/BettboxHelperService.exe
+flutter build windows --profile --no-pub
+New-Item -ItemType Directory -Force build/windows/x64/runner/Profile/portable | Out-Null
+```
+
+保留完整的 `build/windows/x64/runner/Profile` 目录，包括随插件打包的普通 VC++ 运行库。`portable` 子目录启用上游自带的便携模式，预览时不依赖辅助服务安装。Profile 默认不包含 AI 后台。如需验证只读桥接，另外将 `libclash/windows/claudeguard` 整个目录复制到来宾应用目录下，保持子目录名称不变。
+
+该组合使用精简开发核心和手工暂存的后台，不是统一安装包，也不应作为生产发行版分发。
+
 ## 验证边界
 
 测试覆盖只读进程调用、结构化输出校验及界面失败状态。原生构建成功不代表服务安装、实际出口锁定或故障断网已经通过验收。
 
-开发构建未签名，未安装服务，未修改系统代理或防火墙。当前不要用于承载真实 AI 账号业务。
+开发构建未签名，构建过程不会安装服务或修改系统代理、防火墙。服务安装及故障注入只在 [隔离虚拟机](VM-LAB.md) 中单独执行。当前不要用于承载真实 AI 账号业务。
