@@ -26,6 +26,7 @@ Agent 接口初期只读，不能撤防或修改出口。
 设置草稿读取节点时不执行配置脚本，因此脚本动态生成的节点暂不显示。
 当前住宅代理采用 SOCKS5 用户名密码认证。规则生成器拒绝策略组作为前置节点及显式 listeners/tunnels 入站绑定，仍需系统级接管覆盖未识别进程与绕过代理的流量。
 单一安装包、配置事务和系统级阻断需要分别实现并验证。
+已完成无真实账号的隔离虚拟机测试，包括后台安装与管道、实际核心双跳故障、进程级直连阻断及重启持久性。住宅和机场节点均为模拟服务，生产配置协调器及完整协议覆盖仍待验收，详见 [虚拟机验收环境](VM-LAB.md)。
 不能承诺故障后第一条请求一定被拦截。
 
 [Windows 构建步骤](BUILD-WINDOWS.md)及[分阶段验收清单](ACCEPTANCE.md)记录了当前验证范围。
@@ -33,5 +34,5 @@ Agent 接口初期只读，不能撤防或修改出口。
 ## 上游与许可证
 
 基线为 appshubcc/Bettbox 的 a5944ba，保留其 GPLv3 及原作者声明。
-ClaudeGuard 后台已按 aquafeeel/ClaudeGuard-Bettbox 的 dedeef3 导入源码并接入 Debug 构建，独立命名但未安装或启动，详见 [后台构建说明](BACKEND-BUILD.md)。
+ClaudeGuard 后台已按 aquafeeel/ClaudeGuard-Bettbox 的 dedeef3 导入源码并接入 Debug 构建，采用独立命名。构建不会自动安装或启动后台，服务实测仅在隔离来宾执行，详见 [后台构建说明](BACKEND-BUILD.md)。
 发布时保留依赖许可和对应源码，不能沿用上游签名或声称官方发行。

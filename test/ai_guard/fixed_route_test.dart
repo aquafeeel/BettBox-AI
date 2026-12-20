@@ -50,6 +50,48 @@ void main() {
     );
     expect(build(), fixture);
   });
+  test('isolated Windows chain fixture comes from the product generator', () {
+    final base = <String, Object?>{
+      'mixed-port': 7890,
+      'allow-lan': false,
+      'bind-address': '127.0.0.1',
+      'log-level': 'debug',
+      'ipv6': false,
+      'dns': {'enable': false},
+      'proxies': [
+        {
+          'name': 'Airport',
+          'type': 'socks5',
+          'server': '192.0.2.20',
+          'port': 19080,
+          'username': 'lab-airport',
+          'password': 'airport-fixture',
+          'udp': false,
+        },
+      ],
+      'proxy-groups': [
+        {
+          'name': 'Default',
+          'type': 'select',
+          'proxies': ['Airport', 'DIRECT'],
+        },
+      ],
+      'rules': ['MATCH,DIRECT'],
+    };
+    final actual = FixedResidentialRoute.build(
+      base: base,
+      frontNode: 'Airport',
+      server: '192.0.2.20',
+      port: 19081,
+      username: 'lab-residential',
+      password: 'residential-fixture',
+      processNames: ['ProtectedProbe.exe'],
+    );
+    expect(
+      actual,
+      jsonDecode(File('core/testdata/ai_vm_chain.json').readAsStringSync()),
+    );
+  });
   test(
     'fixed chain precedes existing rules without changing base or credentials',
     () {

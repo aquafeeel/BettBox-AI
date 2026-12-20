@@ -15,6 +15,12 @@
 
 ```powershell
 flutter pub get
+dart run setup.dart assets
+if ($LASTEXITCODE -ne 0) { throw 'Required asset download failed' }
+foreach ($asset in 'GeoSite.dat', 'geoip.metadb', 'ASN.mmdb', 'BundleMRS.7z') {
+    $file = Get-Item -LiteralPath "assets/data/$asset" -ErrorAction Stop
+    if ($file.Length -eq 0) { throw "Required asset is empty $asset" }
+}
 flutter test test/ai_guard
 flutter analyze lib/ai_guard lib/views/ai_guard.dart test/ai_guard
 
@@ -41,6 +47,8 @@ flutter build windows --debug --no-pub
 ```
 
 输出目录为 `build/windows/x64/runner/Debug`。必须保留完整目录，单独复制 EXE 无法运行。
+
+`setup.dart assets` 从上游 `appshubcc/bett-rules` 发布下载四份必需数据，并可能刷新 Telegram 地址列表。直接运行 Flutter 构建会跳过这一步，当前程序在首次初始化缺失数据时会退出。构建完成后，确认 `data/flutter_assets/assets/data` 包含上述四份非空文件。受限网络中可使用已有代理下载 `setup.dart` 列出的相同官方资源，并核对发布记录中的文件大小与 SHA-256，避免把错误页面当作数据打包。
 
 Debug 界面和部分原生插件依赖 `MSVCP140D.dll`、`VCRUNTIME140D.dll` 和 `ucrtbased.dll` 等调试运行库。干净 Windows 来宾通常没有这些文件，复制 Debug 目录可能无法启动。后台的静态运行库处理不覆盖 Flutter 界面和插件。
 
