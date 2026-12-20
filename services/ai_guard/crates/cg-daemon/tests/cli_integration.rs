@@ -1,5 +1,6 @@
 //! End-to-end integration tests spawning real `claudeguard-daemon.exe` and `claudeguard-cli.exe`.
 
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -12,6 +13,13 @@ use cg_daemon::journal::{
 use cg_daemon::protocol::{AnchorKind, Config, PipeRequest, PipeResponse};
 
 static INT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+// Allows host-built tests to run in a disposable VM without recreating host paths.
+fn test_binary(name: &str, fallback: &str) -> PathBuf {
+    std::env::var_os("BETTBOX_AI_TEST_BIN_DIR")
+        .map(|dir| PathBuf::from(dir).join(name))
+        .unwrap_or_else(|| PathBuf::from(fallback))
+}
 
 fn unique_pipe() -> String {
     let n = INT_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -30,8 +38,8 @@ impl Drop for ChildGuard {
 #[test]
 #[ignore = "Runs live firewall recovery. Use a disposable Windows VM with explicit --ignored."]
 fn real_daemon_console_and_cli_binaries_roundtrip() {
-    let cli_bin = env!("CARGO_BIN_EXE_claudeguard-cli");
-    let daemon_bin = env!("CARGO_BIN_EXE_claudeguard-daemon");
+    let cli_bin = test_binary("claudeguard-cli.exe", env!("CARGO_BIN_EXE_claudeguard-cli"));
+    let daemon_bin = test_binary("claudeguard-daemon.exe", env!("CARGO_BIN_EXE_claudeguard-daemon"));
 
     let dir = tempfile::tempdir().unwrap();
     let pipe = unique_pipe();
@@ -56,7 +64,7 @@ fn real_daemon_console_and_cli_binaries_roundtrip() {
         .unwrap();
     assert!(store.path().exists());
 
-    let restore = Command::new(cli_bin)
+    let restore = Command::new(&cli_bin)
         .args(["--restore", "--pipe", &pipe, "--data-dir", &dir.path().to_string_lossy(), "--timeout-ms", "100"])
         .output()
         .expect("explicit offline recovery in disposable VM");
@@ -78,8 +86,8 @@ fn real_daemon_console_and_cli_binaries_roundtrip() {
         .expect("spawn claudeguard-daemon --console");
     let _guard = ChildGuard(child);
 
-    // Wait up to 8s for Named Pipe endpoint to accept connections (debug builds scan process tree on boot).
-    let deadline = Instant::now() + Duration::from_secs(8);
+    // Debug process discovery and COM inventory can be slower on VM storage.
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut client = loop {
         match PipeClient::connect(&pipe, 100) {
             Ok(c) => break c,
@@ -111,7 +119,7 @@ fn real_daemon_console_and_cli_binaries_roundtrip() {
     drop(client);
 
     // `claudeguard-cli --status` returns exit 0 and JSON daemon_online=true.
-    let status_out = Command::new(cli_bin)
+    let status_out = Command::new(&cli_bin)
         .args([
             "--status",
             "--pipe",
@@ -126,7 +134,7 @@ fn real_daemon_console_and_cli_binaries_roundtrip() {
     assert_eq!(status_json["daemon_online"], true);
 
     // `claudeguard-cli --check` returns exit 2 because daemon hasn't passed an egress round yet.
-    let check_out = Command::new(cli_bin)
+    let check_out = Command::new(&cli_bin)
         .args(["--check", "--pipe", &pipe])
         .output()
         .expect("run claudeguard-cli --check");
@@ -136,7 +144,7 @@ fn real_daemon_console_and_cli_binaries_roundtrip() {
     assert_eq!(check_json["passed"], false);
 
     // `claudeguard-cli --restore` hits live pipe -> Flow B disarm -> exit 0.
-    let restore_out = Command::new(cli_bin)
+    let restore_out = Command::new(&cli_bin)
         .args([
             "--restore",
             "--pipe",
@@ -156,7 +164,7 @@ fn real_daemon_console_and_cli_binaries_roundtrip() {
 #[test]
 #[ignore = "Runs live firewall recovery. Use a disposable Windows VM with explicit --ignored."]
 fn real_cli_restore_falls_back_to_offline_wal_when_daemon_absent() {
-    let cli_bin = env!("CARGO_BIN_EXE_claudeguard-cli");
+    let cli_bin = test_binary("claudeguard-cli.exe", env!("CARGO_BIN_EXE_claudeguard-cli"));
     let dir = tempfile::tempdir().unwrap();
     let missing_pipe = unique_pipe();
 
