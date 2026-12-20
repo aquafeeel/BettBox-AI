@@ -10,8 +10,22 @@ $bundle = Join-Path $repo 'libclash\windows\claudeguard'
 $manifest = Join-Path $PSScriptRoot 'Cargo.toml'
 
 # Build only. Never run a daemon, install a service or invoke a recovery command.
-& $Cargo build --locked --manifest-path $manifest --target-dir $target -p cg-daemon --bins
-if ($LASTEXITCODE -ne 0) { throw 'AI guard backend build failed' }
+$previousFlags = $env:RUSTFLAGS
+$previousEncodedFlags = $env:CARGO_ENCODED_RUSTFLAGS
+try {
+    # The service and CLI live in their own directory. A clean Windows machine
+    # must not need VC runtime DLLs from the Flutter executable's parent folder.
+    if ($previousEncodedFlags) {
+        $env:CARGO_ENCODED_RUSTFLAGS = $previousEncodedFlags + [char]31 + '-C' + [char]31 + 'target-feature=+crt-static'
+    } else {
+        $env:RUSTFLAGS = "$previousFlags -C target-feature=+crt-static".Trim()
+    }
+    & $Cargo build --locked --manifest-path $manifest --target-dir $target -p cg-daemon --bins
+    if ($LASTEXITCODE -ne 0) { throw 'AI guard backend build failed' }
+} finally {
+    $env:RUSTFLAGS = $previousFlags
+    $env:CARGO_ENCODED_RUSTFLAGS = $previousEncodedFlags
+}
 
 $revision = & git -C $repo rev-parse HEAD
 if ($LASTEXITCODE -ne 0) { throw 'Cannot identify source revision' }
@@ -29,6 +43,7 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'UPSTREAM.txt') -Destination $bu
 $info = [ordered]@{
     schema = 1
     development_only = $true
+    crt_linkage = 'static'
     upstream_commit = 'dedeef3a5f78c8cd46e3be2c19697e191e741d71'
     source_commit = "$revision".Trim()
     source_dirty = $sourceDirty

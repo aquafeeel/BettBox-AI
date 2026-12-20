@@ -21,6 +21,8 @@ flutter build windows --debug --no-pub
 
 Cargo 使用锁定依赖，输出到忽略目录 `.dart_tool/ai_guard_target`。脚本将两项开发二进制、许可证、来源及构建记录复制到 `libclash/windows/claudeguard`。记录包含来源提交、工作区是否有后台改动、构建时间及二进制 SHA256。
 
+Windows 后台与 CLI 静态链接 MSVC 运行库，构建记录标记 `crt_linkage=static`。两项程序放在独立子目录时，仍可在未安装 VC++ Redistributable 的测试系统运行。构建脚本保留已有 Rust 编译参数，并在成功或失败后恢复进程环境变量。
+
 CMake 仅在该记录存在时将后台复制进 Debug 目录。Release 和 Profile 不打包该后台。脚本和打包过程均不会注册、启动服务或执行恢复命令。
 
 `build/windows/x64/runner/Debug/claudeguard` 是界面只读桥接查找的位置。后台尚未安装时应显示离线，不能显示已保护。当前构建不是安装包。
