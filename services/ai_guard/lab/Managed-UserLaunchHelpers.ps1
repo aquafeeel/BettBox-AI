@@ -1,0 +1,25 @@
+function Assert-BettBoxManagedUserLaunchReceipt {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$ProcessResult,
+        [Parameter(Mandatory)][string]$ExpectedSid,
+        [Parameter(Mandatory)][string]$ExpectedProfile,
+        [Parameter(Mandatory)][string]$ExpectedProject,
+        [Parameter(Mandatory)][ValidateSet(0, 10)][int]$ExpectedApplicationExit
+    )
+    if ([Text.Encoding]::UTF8.GetByteCount([string]$ProcessResult.Stdout) -gt 262144) { throw 'The launch receipt exceeds the finite evidence size' }
+    $rows = @(([string]$ProcessResult.Stdout -split '\r?\n') | Where-Object { $_ } | ForEach-Object { $_ | ConvertFrom-Json -ErrorAction Stop })
+    $expectedCode = if ($ExpectedApplicationExit -eq 0) { 0 } else { 2 }
+    if ($rows.Count -ne 2 -or $ProcessResult.ExitCode -ne $expectedCode) { throw 'Expected the installed launcher to start and finish the fixture' }
+    $start, $end = $rows
+    $prefix = $ExpectedProfile + '\AppData\Local\BettBoxAI\ManagedLaunches\launch-'
+    if ($start.status -cne 'started' -or $start.ok -cne $true -or $start.process_id -lt 1 -or
+        $start.appcontainer_sid -cne $ExpectedSid -or $start.generation -lt 1 -or -not $start.service_boot_id -or
+        $start.production_ready -cne $false -or $start.shared_workspace_write -cne $ExpectedProject -or
+        -not ([string]$start.logs_directory).StartsWith($prefix, [StringComparison]::Ordinal) -or
+        ([string]$start.logs_directory).Substring($prefix.Length) -cnotmatch '^[A-Za-z0-9_-]+$' -or
+        $end.status -cne 'exited' -or $end.exit_code -ne $ExpectedApplicationExit -or
+        $end.ok -cne ($ExpectedApplicationExit -eq 0) -or $end.production_ready -cne $false -or
+        $end.logs_directory -cne $start.logs_directory) { throw 'The installed product launch receipts do not match this ordinary-user fixture' }
+    return [pscustomobject]@{started = $true; application_exit = $end.exit_code; process_id = $start.process_id; package_sid = $start.appcontainer_sid; generation = $start.generation; service_boot_id = $start.service_boot_id; logs_directory = $start.logs_directory}
+}

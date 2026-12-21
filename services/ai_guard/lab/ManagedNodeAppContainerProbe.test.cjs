@@ -4,7 +4,18 @@ const assert = require('node:assert/strict')
 const { spawnSync } = require('node:child_process')
 const path = require('node:path')
 const test = require('node:test')
-const { validateArguments, childArguments, endpoint, completionRecord } = require('./ManagedNodeAppContainerProbe.cjs')
+const { validateArguments, childArguments, endpoint, completionRecord, workspaceRoot } = require('./ManagedNodeAppContainerProbe.cjs')
+
+test('the ordinary-user fixture may write only its fixed run project', () => {
+  const run = '20261222T003000Z'
+  const root = 'C:\\Users\\BettBoxAILab1234abcd\\BettBoxAIUserLaunch\\' + run
+  assert.equal(workspaceRoot(run, '', root), 'C:\\BettBox-AI-Acceptance\\Protocol\\' + run)
+  assert.equal(workspaceRoot(run, root, root), root)
+  for (const candidate of [root + '\\extra', root + 'other', root.replace('BettBoxAILab1234abcd', 'Administrator'), root.replace('BettBoxAIUserLaunch', '..'), '\\\\server\\share\\' + run]) {
+    assert.throws(() => workspaceRoot(run, candidate, candidate))
+  }
+  assert.throws(() => workspaceRoot(run, root, root + '\\different'))
+})
 
 test('only an explicitly finished fixed network result may complete a held runtime', () => {
   assert.equal(completionRecord(['system-dns', '20261221T120000Z', 'node-test'], 10), 'finished|system-dns|20261221T120000Z|node-test|10')

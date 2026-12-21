@@ -50,7 +50,15 @@ func run() int {
 		"started": true, "appcontainer": contained, "appcontainer_sid": packageSid, "executable": executable,
 		"pid": os.Getpid(), "mode": mode, "label": label,
 	})
-	root := filepath.Join(`C:\BettBox-AI-Acceptance\Protocol`, runID)
+	workingDirectory, err := os.Getwd()
+	if err != nil {
+		return 20
+	}
+	root, err := workspaceRoot(runID, os.Getenv("BETTBOX_AI_LAB_WORKSPACE"), workingDirectory)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 20
+	}
 	if err := os.WriteFile(filepath.Join(root, label+".started.json"), marker, 0600); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 20
@@ -164,6 +172,17 @@ func run() int {
 	}
 	fmt.Println("received=" + label)
 	return 0
+}
+
+func workspaceRoot(runID, workspace, workingDirectory string) (string, error) {
+	if workspace == "" {
+		return filepath.Join(`C:\BettBox-AI-Acceptance\Protocol`, runID), nil
+	}
+	pattern := `^C:\\Users\\BettBoxAILab[0-9a-f]{8}\\BettBoxAIUserLaunch\\` + regexp.QuoteMeta(runID) + `$`
+	if !regexp.MustCompile(pattern).MatchString(workspace) || workspace != workingDirectory {
+		return "", fmt.Errorf("unexpected ordinary-user fixture workspace")
+	}
+	return workspace, nil
 }
 
 func appContainerIdentity() (bool, string, error) {

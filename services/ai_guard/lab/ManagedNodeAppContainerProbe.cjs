@@ -28,6 +28,13 @@ function completionRecord(args, code) {
   return ['finished', ...args, code].join('|')
 }
 
+function workspaceRoot(run, workspace, workingDirectory) {
+  if (!workspace) return path.win32.join('C:\\BettBox-AI-Acceptance\\Protocol', run)
+  const pattern = /^C:\\Users\\BettBoxAILab[0-9a-f]{8}\\BettBoxAIUserLaunch\\[0-9]{8}T[0-9]{6}Z$/
+  if (!pattern.test(workspace) || workspace !== workingDirectory || path.win32.basename(workspace) !== run) throw new Error('Unexpected ordinary-user fixture workspace')
+  return workspace
+}
+
 function invokeNative(mode, run, label, root) {
   const handles = []
   try {
@@ -99,7 +106,7 @@ async function main(args) {
     return 20
   }
   const [mode, run, label] = args
-  const root = path.win32.join('C:\\BettBox-AI-Acceptance\\Protocol', run)
+  const root = workspaceRoot(run, process.env.BETTBOX_AI_LAB_WORKSPACE, process.cwd())
   try {
     fs.writeFileSync(path.join(root, label + '.node-started.json'), JSON.stringify({
       started: true, executable: process.execPath, node: process.versions.node, pid: process.pid, mode, label
@@ -127,10 +134,10 @@ if (require.main === module) {
     // our timer resolved. The external job controller may stop this fixture
     // only after its explicit completed result, token and receiver checks.
     if ([0, 10].includes(code)) {
-      const file = path.win32.join('C:\\BettBox-AI-Acceptance\\Protocol', args[1], args[2] + '.node-completed')
+      const file = path.win32.join(workspaceRoot(args[1], process.env.BETTBOX_AI_LAB_WORKSPACE, process.cwd()), args[2] + '.node-completed')
       fs.writeFileSync(file, completionRecord(args, code))
     }
     process.exit(code)
   }, () => process.exit(20))
 }
-module.exports = { validateArguments, childArguments, endpoint, completionRecord }
+module.exports = { validateArguments, childArguments, endpoint, completionRecord, workspaceRoot }
