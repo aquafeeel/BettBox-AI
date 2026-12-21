@@ -342,7 +342,10 @@ mod native {
             && !filter.providerKey.is_null()
             && unsafe { *filter.providerKey == PROVIDER }
             && filter.action.r#type == FWP_ACTION_BLOCK
-            && filter.flags == FWPM_FILTER_FLAG_PERSISTENT
+            // BFE returns INDEXED on these package filters even when omitted
+            // during creation. It changes lookup performance only. Persistence
+            // remains mandatory and every other flag remains rejected.
+            && filter.flags.0 & !FWPM_FILTER_FLAG_INDEXED.0 == FWPM_FILTER_FLAG_PERSISTENT.0
             && filter.weight.r#type == FWP_UINT8
             && unsafe { filter.weight.Anonymous.uint8 == 15 }
             && filter.numFilterConditions as usize == expected.len()
@@ -357,9 +360,10 @@ mod native {
                 return Ok(());
             }
         }
-        Err(PlatformError::Io(
-            "Managed isolation filter is disabled or has a different scope".into(),
-        ))
+        Err(PlatformError::Io(format!(
+            "Managed isolation filter scope mismatch kind={kind:?} flags=0x{:08X} weight_type={:?} conditions={}",
+            filter.flags.0, filter.weight.r#type, filter.numFilterConditions
+        )))
     }
     fn validate_provider(value: &FWPM_PROVIDER0) -> PlatformResult<()> {
         if value.providerKey == PROVIDER
@@ -588,6 +592,49 @@ mod native {
                 },
                 ..Default::default()
             }
+        }
+
+        #[test]
+        fn bfe_indexing_does_not_change_the_persistent_block_scope() {
+            let sid = Sid::derive().unwrap();
+            for kind in kinds(true) {
+                let mut provider = PROVIDER;
+                let mut rules = conditions(kind, sid.0);
+                let mut filter = sample(kind, &mut provider, &mut rules);
+                filter.flags |= FWPM_FILTER_FLAG_INDEXED;
+                assert!(validate_filter(&filter, kind, sid.0).is_ok());
+                for rejected in [
+                    FWPM_FILTER_FLAG_DISABLED,
+                    FWPM_FILTER_FLAG_BOOTTIME,
+                    FWPM_FILTER_FLAG_HAS_PROVIDER_CONTEXT,
+                    FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT,
+                    FWPM_FILTER_FLAG_PERMIT_IF_CALLOUT_UNREGISTERED,
+                    FWPM_FILTER_FLAGS(0x80000000),
+                ] {
+                    filter.flags =
+                        FWPM_FILTER_FLAG_PERSISTENT | FWPM_FILTER_FLAG_INDEXED | rejected;
+                    assert!(validate_filter(&filter, kind, sid.0).is_err());
+                }
+                filter.flags = FWPM_FILTER_FLAG_INDEXED;
+                assert!(validate_filter(&filter, kind, sid.0).is_err());
+            }
+        }
+
+        #[test]
+        fn rejected_filter_reports_its_native_scope_without_exposing_user_data() {
+            let sid = Sid::derive().unwrap();
+            let mut provider = PROVIDER;
+            let kind = Kind::HoldV4;
+            let mut rules = conditions(kind, sid.0);
+            let mut filter = sample(kind, &mut provider, &mut rules);
+            filter.flags |= FWPM_FILTER_FLAG_DISABLED;
+            let message = validate_filter(&filter, kind, sid.0)
+                .unwrap_err()
+                .to_string();
+            assert!(message.contains("kind=HoldV4"));
+            assert!(message.contains("flags=0x"));
+            assert!(message.contains("conditions=1"));
+            assert!(!message.contains("S-1-"));
         }
 
         #[test]
