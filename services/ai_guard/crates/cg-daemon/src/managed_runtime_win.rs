@@ -2,7 +2,7 @@
 use crate::managed_config::{CoreProof, MachineIntent, ManagedDriver, ManagedRecord};
 use cg_platform::{
     crypto_win::{self, DpapiScope},
-    managed_egress_win, managed_listener_win,
+    managed_egress_win, managed_isolation_win, managed_listener_win,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -326,8 +326,17 @@ impl ManagedDriver for NativeManagedDriver {
         .map_err(|_| error())
     }
     fn hold(&mut self, programs: &[String]) -> Result<(), String> {
-        managed_egress_win::hold(&programs.iter().map(PathBuf::from).collect::<Vec<_>>())
-            .map_err(|_| error())?;
+        // Attempt both independent holds even if one policy has been damaged.
+        // Only a complete readback can later report verified protection.
+        let policies = [
+            managed_isolation_win::hold()
+                .map_err(|e| format!("Managed isolation hold failed ({e})")),
+            managed_egress_win::hold(&programs.iter().map(PathBuf::from).collect::<Vec<_>>())
+                .map_err(|_| error()),
+        ];
+        for result in policies {
+            result?;
+        }
         let core = self.prepare_core()?;
         managed_listener_win::reserve(&core)
             .map_err(|e| format!("Managed proxy reservation failed ({e})"))
@@ -338,6 +347,8 @@ impl ManagedDriver for NativeManagedDriver {
             held,
         )
         .map_err(|_| error())?;
+        managed_isolation_win::verify(held)
+            .map_err(|e| format!("Managed isolation verification failed ({e})"))?;
         managed_listener_win::verify_reservation(&self.runtime.join(CORE_NAME))
             .map_err(|e| format!("Managed proxy reservation verification failed ({e})"))?;
         if !held {
@@ -417,7 +428,11 @@ impl ManagedDriver for NativeManagedDriver {
     fn release(&mut self, programs: &[String]) -> Result<(), String> {
         self.verify_core_listener()?;
         managed_egress_win::release(&programs.iter().map(PathBuf::from).collect::<Vec<_>>())
-            .map_err(|_| error())
+            .map_err(|_| error())?;
+        // The package remains held until the trusted core and path policy are
+        // already verified. Any failure returns through the engine's hold path.
+        managed_isolation_win::release()
+            .map_err(|e| format!("Managed isolation release failed ({e})"))
     }
     fn lab_build(&self) -> bool {
         cfg!(feature = "lab-acceptance")
