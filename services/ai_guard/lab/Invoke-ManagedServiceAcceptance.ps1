@@ -90,7 +90,7 @@ function Invoke-BettBoxManagedServiceAcceptance {
         if ($restoredAdapters.Count -ne 1 -or $restoredAdapters[0].MacAddress -cne '00155D017E0A' -or
             ($restoredAdapters[0].SwitchName -and $restoredAdapters[0].SwitchName -cne 'BettBox-AI-Isolated-Lab')) { throw 'Unexpected restored baseline adapter' }
         Connect-VMNetworkAdapter -VMNetworkAdapter $restoredAdapters[0] -SwitchName 'BettBox-AI-Isolated-Lab'
-        if ((Get-VM -Id $proVm.Id).State -eq 'Off') { Start-VM -VM $proVm | Out-Null }
+        if ((Get-VM -Id $proVm.Id).State -ne 'Running') { Start-VM -VM $proVm | Out-Null }
         $until = [DateTime]::UtcNow.AddMinutes(3)
         do {
             try { $pro = New-PSSession -VMId $proVm.Id -Credential $ProCredential -ErrorAction Stop }
@@ -180,12 +180,12 @@ function Invoke-BettBoxManagedServiceAcceptance {
             $global:ManagedLabFirewall = @()
             $global:ManagedLabReceiver = $null
             foreach ($role in 'airport', 'residential') {
-                $home = "C:\BettBox-AI-Lab\Chain\$run\$role"
-                New-Item -ItemType Directory -Path $home | Out-Null
+                $nodeDirectory = "C:\BettBox-AI-Lab\Chain\$run\$role"
+                New-Item -ItemType Directory -Path $nodeDirectory | Out-Null
                 $port = if ($role -ceq 'airport') { 19080 } else { 19081 }
                 $auth = if ($role -ceq 'airport') { 'lab-airport:airport-fixture' } else { 'lab-residential:residential-fixture' }
                 $config = @{'mixed-port' = $port; 'allow-lan' = $true; 'bind-address' = '192.0.2.20'; authentication = @($auth); mode = 'rule'; 'log-level' = 'debug'; ipv6 = $false; dns = @{enable = $false}; rules = @('MATCH,DIRECT')}
-                [IO.File]::WriteAllText("$home\config.json", ($config | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
+                [IO.File]::WriteAllText("$nodeDirectory\config.json", ($config | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
             }
             [IO.File]::WriteAllText("C:\BettBox-AI-Lab\Chain\$run\synthetic-ip.txt", '8.8.8.8')
             foreach ($rule in @(@('socks', 19080, 'C:\BettBox-AI-Lab\Tools\BettBoxAILabCore.exe'), @('http', 18765, 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'))) {
