@@ -69,9 +69,7 @@ function Invoke-BettBoxManagedServiceAcceptance {
         $result.receiver_vm_id = [string]$rcvVm.Id
         Write-Host 'Preserving current protected guest before restoring its clean lab checkpoint'
         Checkpoint-VM -VM $proVm -SnapshotName ("Managed-Before-$id")
-        $preservedItems = @(Get-VMSnapshot -VM $proVm | Where-Object { $_.Name -ceq "Managed-Before-$id" })
-        if ($preservedItems.Count -ne 1) { throw 'Could not verify the new preservation checkpoint' }
-        $preserved = $preservedItems[0]
+        $preserved = Wait-BettBoxManagedLabCheckpoint -VMId $proVm.Id -Name ("Managed-Before-$id")
         $result.preserved_snapshot_id = [string]$preserved.Id
         $result.preserved_snapshot_name = $preserved.Name
         [IO.File]::WriteAllText((Join-Path $output 'preserved-state.json'), ($result | ConvertTo-Json -Depth 5), [Text.UTF8Encoding]::new($false))

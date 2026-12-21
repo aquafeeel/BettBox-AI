@@ -1,4 +1,25 @@
-# Pure helpers shared by the managed-service lab runner and its local checks.
+# Validation and read-only checkpoint lookup for the fixed managed-service lab.
+function Wait-BettBoxManagedLabCheckpoint {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][guid]$VMId,
+        [Parameter(Mandatory)][string]$Name,
+        [ValidateRange(1, 60)][int]$TimeoutSeconds = 30
+    )
+    if ($VMId -ne [guid]'0a66a0bb-375e-4e37-91b3-9161edd29c14' -or $Name -cnotmatch '^Managed-Before-\d{8}T\d{6}Z$') { throw 'Unexpected preservation checkpoint identity' }
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    do {
+        $matches = @(Get-VMSnapshot -VMName 'BettBox-AI-Test-Pro' | Where-Object { $_.Name -ceq $Name })
+        if ($matches.Count -gt 1) { throw 'The new preservation checkpoint is ambiguous' }
+        if ($matches.Count -eq 1) {
+            if ($matches[0].VMId -ne $VMId) { throw 'The preservation checkpoint belongs to a different VM' }
+            return $matches[0]
+        }
+        Start-Sleep -Milliseconds 500
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw 'Could not verify the new preservation checkpoint before the deadline'
+}
+
 function New-BettBoxManagedLabRequest {
     [CmdletBinding()]
     param(

@@ -10,6 +10,35 @@ function Assert-BettBoxManagedHelperThrows([scriptblock]$Action, [string]$Messag
     try { & $Action | Out-Null } catch { $thrown = $true }
     Assert-BettBoxManagedHelper $thrown $Message
 }
+$script:checkpointQueries = 0
+$script:checkpointSleeps = 0
+$script:duplicateCheckpoint = $false
+$script:checkpointWrongVm = $false
+function Get-VMSnapshot {
+    param([string]$VMName)
+    if ($VMName -cne 'BettBox-AI-Test-Pro') { throw 'Unexpected checkpoint query target' }
+    $script:checkpointQueries++
+    if ($script:checkpointQueries -lt 3) { return }
+    $vm = if ($script:checkpointWrongVm) { [guid]::Empty } else { [guid]'0a66a0bb-375e-4e37-91b3-9161edd29c14' }
+    $item = [pscustomobject]@{Name = 'Managed-Before-20261221T000000Z'; VMId = $vm; Id = 'preserved-1'}
+    if ($script:duplicateCheckpoint) { return @($item, $item) }
+    return $item
+}
+function Start-Sleep { param([int]$Milliseconds) $script:checkpointSleeps++ }
+try {
+    $preserved = Wait-BettBoxManagedLabCheckpoint -VMId '0a66a0bb-375e-4e37-91b3-9161edd29c14' -Name 'Managed-Before-20261221T000000Z'
+    Assert-BettBoxManagedHelper ($preserved.Id -ceq 'preserved-1' -and $script:checkpointQueries -eq 3 -and $script:checkpointSleeps -eq 2) 'Checkpoint lookup must tolerate delayed Hyper-V visibility'
+    Assert-BettBoxManagedHelperThrows { Wait-BettBoxManagedLabCheckpoint -VMId ([guid]::Empty) -Name 'Managed-Before-20261221T000000Z' } 'A different VM ID must be rejected'
+    Assert-BettBoxManagedHelperThrows { Wait-BettBoxManagedLabCheckpoint -VMId '0a66a0bb-375e-4e37-91b3-9161edd29c14' -Name 'Clean-Windows-Offline-Test-Binaries' } 'Preservation lookup must reject unrelated snapshots'
+    $script:duplicateCheckpoint = $true
+    Assert-BettBoxManagedHelperThrows { Wait-BettBoxManagedLabCheckpoint -VMId '0a66a0bb-375e-4e37-91b3-9161edd29c14' -Name 'Managed-Before-20261221T000000Z' } 'Ambiguous preservation checkpoints must be rejected'
+    $script:duplicateCheckpoint = $false
+    $script:checkpointWrongVm = $true
+    Assert-BettBoxManagedHelperThrows { Wait-BettBoxManagedLabCheckpoint -VMId '0a66a0bb-375e-4e37-91b3-9161edd29c14' -Name 'Managed-Before-20261221T000000Z' } 'A returned checkpoint must belong to the fixed VM'
+} finally {
+    Remove-Item Function:\Get-VMSnapshot
+    Remove-Item Function:\Start-Sleep
+}
 $candidate = '{"proxies":[]}'
 $programs = @('C:\BettBox-AI-Acceptance\Tools\ManagedProtectedProbe.exe')
 $request = New-BettBoxManagedLabRequest -Candidate $candidate -Programs $programs -RequestId ('1' * 64)
