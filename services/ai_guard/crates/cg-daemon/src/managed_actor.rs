@@ -17,6 +17,66 @@ use std::{
     },
 };
 
+#[derive(Debug, PartialEq, Eq)]
+struct ManagedNotification {
+    class: &'static str,
+    title: &'static str,
+    body: &'static str,
+}
+
+fn transition_changed(before: &ManagedGuardStatus, after: &ManagedGuardStatus) -> bool {
+    before.phase != after.phase
+        || before.generation != after.generation
+        || before.enrolled != after.enrolled
+        || before.blocked_verified != after.blocked_verified
+        || before.core_verified != after.core_verified
+        || before.proxy_port != after.proxy_port
+        || before.expected_ip != after.expected_ip
+        || before.observed_ip != after.observed_ip
+}
+
+fn transition_notification(
+    before: &ManagedGuardStatus,
+    after: &ManagedGuardStatus,
+) -> Option<ManagedNotification> {
+    if !transition_changed(before, after) {
+        return None;
+    }
+    let verified_route = after.enrolled
+        && after.generation > 0
+        && after.phase == "active"
+        && after.core_verified
+        && !after.blocked_verified
+        && after.proxy_port == 17890
+        && after.expected_ip.is_some()
+        && after.expected_ip == after.observed_ip;
+    if verified_route {
+        Some(ManagedNotification {
+            class: "recover",
+            title: "BettBox-AI 住宅链路已通过核验",
+            body: "固定住宅出口与专用代理核心已核验，可以通过专用代理访问网络。当前实验版本仍有子进程及系统 DNS 隔离限制。",
+        })
+    } else if after.enrolled
+        && (!after.blocked_verified || after.core_verified || after.phase == "active")
+    {
+        Some(ManagedNotification {
+            class: "protection_unverified",
+            title: "BettBox-AI 保护阻断尚未确认",
+            body: "服务尚未确认已登记程序路径的完整阻断。请立即关闭相关软件并检查保护状态。当前实验保护不能保证所有流量都被阻止。",
+        })
+    } else if after.enrolled
+        && (before.phase == "active" || (before.enrolled && !before.blocked_verified))
+    {
+        Some(ManagedNotification {
+            class: "trip",
+            title: "BettBox-AI 住宅链路已暂停",
+            body: "服务已核验已登记程序路径的阻断。当前实验版本尚未覆盖未登记子进程及系统代发 DNS。请在 BettBox-AI 查看保护状态。",
+        })
+    } else {
+        None
+    }
+}
+
 pub struct ManagedActor<D: ManagedDriver> {
     engine: ManagedConfigEngine<D>,
     legacy: Option<Box<dyn CoordinatorActor>>,
@@ -119,7 +179,7 @@ impl<D: ManagedDriver> ManagedActor<D> {
 
     fn transitioned(&mut self, before: &ManagedGuardStatus) {
         let after = self.engine.status();
-        if before.phase == after.phase && before.generation == after.generation {
+        if !transition_changed(before, &after) {
             return;
         }
         self.next_log = self.next_log.saturating_add(1);
@@ -142,14 +202,9 @@ impl<D: ManagedDriver> ManagedActor<D> {
         if self.logs.len() > 128 {
             self.logs.pop_front();
         }
-        if before.phase == "active" && after.phase != "active" {
-            self.notifier.enqueue("trip","BettBox-AI 已暂停受保护软件联网","住宅链路异常或配置正在变更。受保护软件已停止联网，其他软件可继续使用本机网络。请在 BettBox-AI 查看保护状态。");
-        } else if after.phase == "active" {
-            self.notifier.enqueue(
-                "recover",
-                "BettBox-AI 住宅链路已通过核验",
-                "固定出口与代理配置已核验，受保护软件已恢复联网。",
-            );
+        if let Some(notification) = transition_notification(before, &after) {
+            self.notifier
+                .enqueue(notification.class, notification.title, notification.body);
         }
         self.flush_if_due();
     }
@@ -306,5 +361,95 @@ impl ManagedMonitor {
 impl Drop for ManagedMonitor {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn active() -> ManagedGuardStatus {
+        ManagedGuardStatus {
+            enrolled: true,
+            generation: 1,
+            phase: "active".into(),
+            core_verified: true,
+            proxy_port: 17890,
+            expected_ip: Some("8.8.8.8".into()),
+            observed_ip: Some("8.8.8.8".into()),
+            ..Default::default()
+        }
+    }
+
+    fn held(verified: bool) -> ManagedGuardStatus {
+        ManagedGuardStatus {
+            phase: "held".into(),
+            blocked_verified: verified,
+            core_verified: false,
+            ..active()
+        }
+    }
+
+    #[test]
+    fn an_unverified_hold_requires_an_explicit_warning() {
+        let notice = transition_notification(&active(), &held(false)).unwrap();
+        assert_eq!(notice.class, "protection_unverified");
+        assert!(notice.title.contains("尚未确认"));
+        assert!(notice.body.contains("请立即关闭"));
+        assert!(!notice.body.contains("已停止联网"));
+    }
+
+    #[test]
+    fn a_verified_path_hold_explains_the_remaining_isolation_limits() {
+        let notice = transition_notification(&active(), &held(true)).unwrap();
+        assert_eq!(notice.class, "trip");
+        assert!(notice.body.contains("已登记程序路径"));
+        assert!(notice.body.contains("子进程") && notice.body.contains("DNS"));
+        assert!(!notice.body.contains("受保护软件已停止联网"));
+    }
+
+    #[test]
+    fn recovery_requires_consistent_verified_core_and_pinned_exit() {
+        let mut after = active();
+        after.core_verified = false;
+        assert!(!transition_notification(&held(true), &after).is_some_and(|n| n.class == "recover"));
+        after = active();
+        after.blocked_verified = true;
+        assert!(!transition_notification(&held(true), &after).is_some_and(|n| n.class == "recover"));
+        after = active();
+        after.observed_ip = Some("1.1.1.1".into());
+        assert!(!transition_notification(&held(true), &after).is_some_and(|n| n.class == "recover"));
+        after = active();
+        after.expected_ip = None;
+        after.observed_ip = None;
+        assert!(!transition_notification(&held(true), &after).is_some_and(|n| n.class == "recover"));
+    }
+
+    #[test]
+    fn verified_recovery_describes_the_proxy_route_without_claiming_full_isolation() {
+        let notice = transition_notification(&held(true), &active()).unwrap();
+        assert_eq!(notice.class, "recover");
+        assert!(notice.body.contains("专用代理"));
+        assert!(notice.body.contains("实验"));
+        assert!(!notice.body.contains("受保护软件已恢复联网"));
+    }
+
+    #[test]
+    fn loss_of_hold_verification_is_reported_even_without_a_phase_change() {
+        assert!(transition_changed(&held(true), &held(false)));
+        let notice = transition_notification(&held(true), &held(false)).unwrap();
+        assert_eq!(notice.class, "protection_unverified");
+    }
+
+    #[test]
+    fn repeated_identical_snapshots_do_not_repeat_notifications() {
+        assert!(!transition_changed(&active(), &active()));
+        assert!(transition_notification(&active(), &active()).is_none());
+        assert!(transition_notification(&held(true), &held(true)).is_none());
+    }
+
+    #[test]
+    fn an_unenrolled_snapshot_never_claims_a_verified_hold() {
+        assert!(transition_notification(&active(), &ManagedGuardStatus::default()).is_none());
     }
 }
