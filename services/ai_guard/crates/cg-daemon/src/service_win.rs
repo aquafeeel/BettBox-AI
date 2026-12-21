@@ -302,6 +302,14 @@ impl DaemonRuntime {
                 }
             })?;
 
+        #[cfg(all(windows, not(test)))]
+        if config.service_mode {
+            if let Err(error) = crate::managed_identity_win::allow_ordinary_identity_queries() {
+                coordinator.shutdown();
+                return Err(error);
+            }
+        }
+
         let pipe_server = match PipeServer::start(&config.pipe_name, coordinator.clone()) {
             Ok(srv) => srv,
             Err(err) => {
