@@ -80,7 +80,7 @@ Assert-BettBoxManagedHelperThrows { Assert-BettBoxManagedLabNetwork -ComputerNam
 Assert-BettBoxManagedHelperThrows { Assert-BettBoxManagedLabNetwork -ComputerName AI-GUARD-PRO -ExpectedName AI-GUARD-PRO -ExpectedAddress 192.0.2.10 -Routes @([pscustomobject]@{DestinationPrefix = '::/0'}) -Addresses @($address) } 'IPv6 default route must be rejected'
 Assert-BettBoxManagedHelperThrows { Assert-BettBoxManagedLabNetwork -ComputerName AI-GUARD-PRO -ExpectedName AI-GUARD-PRO -ExpectedAddress 192.0.2.10 -Routes @() -Addresses @($address, $address) } 'Extra IPv4 addresses must be rejected'
 Assert-BettBoxManagedHelperThrows { Assert-BettBoxManagedLabNetwork -ComputerName AI-GUARD-PRO -ExpectedName AI-GUARD-PRO -ExpectedAddress 192.0.2.20 -Routes @() -Addresses @($address) } 'Conflicting guest identity must be rejected'
-$checks = @([pscustomobject]@{Label = 'healthy-protected'; ShouldPass = $true; Protected = $true}, [pscustomobject]@{Label = 'direct-blocked'; ShouldPass = $false; Protected = $true}, [pscustomobject]@{Label = 'ordinary-direct'; ShouldPass = $true; Protected = $false})
+$checks = @([pscustomobject]@{Label = 'healthy-protected'; ShouldPass = $true; Protected = $true; Proxy = $true}, [pscustomobject]@{Label = 'direct-blocked'; ShouldPass = $false; Protected = $true; Proxy = $false}, [pscustomobject]@{Label = 'ordinary-direct'; ShouldPass = $true; Protected = $false; Proxy = $false})
 $entries = @([pscustomobject]@{Request = 'GET /healthy-protected HTTP/1.1'; Peer = '192.0.2.20:40001'}, [pscustomobject]@{Request = 'GET /ordinary-direct HTTP/1.1'; Peer = '192.0.2.10:40002'})
 Assert-BettBoxManagedLabEvidence -Entries $entries -Checks $checks
 Assert-BettBoxManagedHelper $true 'Positive and negative receiver evidence must pass'
@@ -89,4 +89,10 @@ Assert-BettBoxManagedHelperThrows { Assert-BettBoxManagedLabEvidence -Entries @(
 Assert-BettBoxManagedHelperThrows { Assert-BettBoxManagedLabEvidence -Entries @($entries + $entries[0]) -Checks $checks } 'Duplicate positive requests must fail'
 $entries[0].Peer = '192.0.2.10:40001'
 Assert-BettBoxManagedHelperThrows { Assert-BettBoxManagedLabEvidence -Entries $entries -Checks $checks } 'Protected requests must arrive from the residential simulator'
+$proxyCheck = @([pscustomobject]@{Label = 'unlisted-proxy'; ShouldPass = $true; Protected = $false; Proxy = $true})
+$proxyEntry = @([pscustomobject]@{Request = 'GET /unlisted-proxy HTTP/1.1'; Peer = '192.0.2.20:40004'})
+Assert-BettBoxManagedLabEvidence -Entries $proxyEntry -Checks $proxyCheck
+Assert-BettBoxManagedHelper $true 'Unlisted software using the dedicated proxy must arrive from the residential simulator'
+$proxyEntry[0].Peer = '192.0.2.10:40004'
+Assert-BettBoxManagedHelperThrows { Assert-BettBoxManagedLabEvidence -Entries $proxyEntry -Checks $proxyCheck } 'Unlisted software using the dedicated proxy must never bypass the residential simulator'
 Write-Output "$count managed lab helper checks passed"

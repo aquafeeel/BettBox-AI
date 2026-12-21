@@ -101,7 +101,7 @@ function Assert-BettBoxManagedLabEvidence {
         $matches = @($Entries | Where-Object { $_.Request -ceq ('GET /' + $check.Label + ' HTTP/1.1') })
         if ($check.ShouldPass) {
             if ($matches.Count -ne 1) { throw "Expected exactly one receiver request for $($check.Label)" }
-            $peer = if ($check.Protected) { '^192\.0\.2\.20:\d+$' } else { '^192\.0\.2\.10:\d+$' }
+            $peer = if ($check.Proxy) { '^192\.0\.2\.20:\d+$' } else { '^192\.0\.2\.10:\d+$' }
             if ($matches[0].Peer -notmatch $peer) { throw "Unexpected receiver peer for $($check.Label)" }
         } elseif ($matches.Count -ne 0) { throw "A blocked request reached the receiver for $($check.Label)" }
     }

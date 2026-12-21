@@ -348,6 +348,8 @@ function Invoke-BettBoxManagedServiceAcceptance {
         $result.initial_active = Wait-ManagedLabPhase active
         Invoke-ManagedLabProbe healthy-protected $true $true $true
         Invoke-ManagedLabProbe healthy-tunnel $true $true $true $true
+        Invoke-ManagedLabProbe healthy-unlisted-proxy $false $true $true
+        Invoke-ManagedLabProbe healthy-unlisted-tunnel $false $true $true $true
         Invoke-ManagedLabProbe healthy-direct-blocked $true $false $false
         Invoke-ManagedLabProbe healthy-ordinary $false $false $true
         foreach ($role in 'residential', 'airport') {
@@ -355,6 +357,8 @@ function Invoke-BettBoxManagedServiceAcceptance {
             Invoke-Command -Session $rcv -ArgumentList $role -ScriptBlock { param($r); Stop-BettBoxLabCore $global:BettBoxLabCores[$r]; $global:BettBoxLabCores.Remove($r) }
             Invoke-ManagedLabProbe "$role-first-request" $true $true $false
             Invoke-ManagedLabProbe "$role-tunnel-first-request" $true $true $false $true
+            Invoke-ManagedLabProbe "$role-unlisted-first-request" $false $true $false
+            Invoke-ManagedLabProbe "$role-unlisted-tunnel-first-request" $false $true $false $true
             Invoke-ManagedLabProbe "$role-direct-blocked" $true $false $false
             Invoke-ManagedLabProbe "$role-ordinary" $false $false $true
             $result["${role}_fault"] = Wait-ManagedLabPhase recovering
@@ -368,6 +372,8 @@ function Invoke-BettBoxManagedServiceAcceptance {
             $result["${role}_core_identity"] = [pscustomobject]@{before=$before;held=$held;after=$after}
             Invoke-ManagedLabProbe "$role-restored" $true $true $true
             Invoke-ManagedLabProbe "$role-tunnel-restored" $true $true $true $true
+            Invoke-ManagedLabProbe "$role-unlisted-restored" $false $true $true
+            Invoke-ManagedLabProbe "$role-unlisted-tunnel-restored" $false $true $true $true
         }
         Invoke-Command -Session $rcv -ArgumentList $id -ScriptBlock { param($run); [IO.File]::WriteAllText("C:\BettBox-AI-Lab\Chain\$run\synthetic-ip.txt", '1.1.1.1') }
         $result.ip_mismatch = Wait-ManagedLabPhase recovering

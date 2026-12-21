@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -25,7 +24,6 @@ import (
 )
 
 const managedResidential = "BettBox-AI-Residential"
-const managedBaseRules = "BettBoxAI-Unprotected"
 
 var managedMode bool
 var managedPlan *preparedManaged
@@ -73,14 +71,6 @@ func validManagedPath(value string) bool {
 		}
 	}
 	return true
-}
-
-func managedProcessRule(kind, value string) string {
-	// Logic-rule syntax uses parentheses and commas as delimiters. Hex escapes
-	// preserve exact matching for normal Windows paths such as Program Files (x86).
-	pattern := regexp.QuoteMeta(value)
-	pattern = strings.NewReplacer(`\(`, `\x28`, `\)`, `\x29`, ",", `\x2c`).Replace(pattern)
-	return kind + "-REGEX,^" + pattern + "$"
 }
 
 func prepareManaged(params ManagedApplyParams) (*preparedManaged, error) {
@@ -134,29 +124,13 @@ func prepareManaged(params ManagedApplyParams) (*preparedManaged, error) {
 			return nil, invalid
 		}
 	}
-	if raw.SubRules == nil {
-		raw.SubRules = map[string][]string{}
-	}
-	preloadBundledRuleSets(raw)
-	if _, exists := raw.SubRules[managedBaseRules]; exists {
-		return nil, invalid
-	}
-	raw.SubRules[managedBaseRules] = raw.Rule
-	rules := []string{}
-	seen := map[string]bool{}
-	for _, path := range params.Programs {
-		path = strings.ToLower(path)
-		name := path[strings.LastIndex(path, `\`)+1:]
-		for _, match := range []string{managedProcessRule("PROCESS-PATH", path), managedProcessRule("PROCESS-NAME", name)} {
-			if seen[match] {
-				continue
-			}
-			seen[match] = true
-			rules = append(rules, "AND,(("+match+"),(NETWORK,UDP)),REJECT", match+","+managedResidential)
-		}
-	}
-	// Missing process attribution must never fall through to a base DIRECT rule.
-	raw.Rule = append(rules, "SUB-RULE,(OR,((PROCESS-NAME-REGEX,.+),(PROCESS-PATH-REGEX,.+))),"+managedBaseRules, "MATCH,REJECT")
+	// This process owns a dedicated residential-only inbound. Process attribution
+	// may be absent or identify a different child executable, so it cannot select
+	// an ordinary DIRECT route. The ordinary Bettbox core keeps its own rules.
+	raw.Rule = []string{"NETWORK,UDP,REJECT", "MATCH," + managedResidential}
+	raw.SubRules = nil
+	raw.ProxyGroup, raw.ProxyProvider, raw.RuleProvider = nil, nil, nil
+	raw.Proxy = []map[string]any{byName[frontName], residential}
 	raw.Mode = tunnel.Rule
 	raw.FindProcessMode = process.FindProcessAlways
 	raw.Port, raw.SocksPort, raw.RedirPort, raw.TProxyPort = 0, 0, 0, 0

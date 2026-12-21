@@ -17,7 +17,7 @@ func managedFixture(t *testing.T) ManagedApplyParams {
 	return ManagedApplyParams{Candidate: string(data), Digest: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", Generation: 1, Programs: []string{`C:\Lab\Claude.exe`}}
 }
 
-func TestManagedRulesDenyUnknownProcessBeforeBaseDirect(t *testing.T) {
+func TestManagedDedicatedInboundPinsEveryProcessToResidential(t *testing.T) {
 	plan, err := prepareManaged(managedFixture(t))
 	if err != nil {
 		t.Fatal(err)
@@ -29,8 +29,12 @@ func TestManagedRulesDenyUnknownProcessBeforeBaseDirect(t *testing.T) {
 	}{
 		{"Claude.exe", `C:\Lab\Claude.exe`, C.TCP, managedResidential},
 		{"CLAUDE.EXE", `C:\Lab\Claude.exe`, C.UDP, "REJECT"},
-		{"browser.exe", `C:\Browser\browser.exe`, C.TCP, "DIRECT"},
-		{"", "", C.TCP, "REJECT"},
+		{"browser.exe", `C:\Browser\browser.exe`, C.TCP, managedResidential},
+		{"child.exe", `C:\Different\child.exe`, C.TCP, managedResidential},
+		{"", "", C.TCP, managedResidential},
+		{"browser.exe", `C:\Browser\browser.exe`, C.UDP, "REJECT"},
+		{"child.exe", `C:\Different\child.exe`, C.UDP, "REJECT"},
+		{"", "", C.UDP, "REJECT"},
 	} {
 		metadata := &C.Metadata{Process: tc.process, ProcessPath: tc.path, NetWork: tc.network}
 		got := ""
@@ -49,6 +53,37 @@ func TestManagedRulesDenyUnknownProcessBeforeBaseDirect(t *testing.T) {
 	}
 	if plan.config.Controller.ExternalController != "" || plan.config.Controller.ExternalControllerPipe != "" {
 		t.Fatal("managed core exposed a configuration controller")
+	}
+}
+
+func TestManagedDedicatedInboundDiscardsOrdinaryRoutingConfiguration(t *testing.T) {
+	p := managedFixture(t)
+	var candidate map[string]any
+	if err := json.Unmarshal([]byte(p.Candidate), &candidate); err != nil {
+		t.Fatal(err)
+	}
+	candidate["rules"] = []string{"RULE-SET,ordinary-provider,DIRECT", "MATCH,DIRECT"}
+	candidate["sub-rules"] = map[string][]string{"ordinary": {"MATCH,DIRECT"}}
+	candidate["rule-providers"] = map[string]any{"ordinary-provider": map[string]any{"type": "http", "url": "http://192.0.2.254/unused", "behavior": "domain", "path": "unused-rule-provider"}}
+	candidate["proxy-providers"] = map[string]any{"ordinary-proxies": map[string]any{"type": "http", "url": "http://192.0.2.254/unused", "path": "unused-proxy-provider"}}
+	candidate["proxies"] = append(candidate["proxies"].([]any), map[string]any{"name": "Unused", "type": "socks5", "server": "192.0.2.254", "port": 1})
+	data, err := json.Marshal(candidate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Candidate = string(data)
+	plan, err := prepareManaged(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.raw.Rule) != 2 || plan.raw.Rule[0] != "NETWORK,UDP,REJECT" || plan.raw.Rule[1] != "MATCH,"+managedResidential {
+		t.Fatalf("dedicated inbound has unexpected routing rules %v", plan.raw.Rule)
+	}
+	if len(plan.raw.SubRules) != 0 || len(plan.raw.ProxyGroup) != 0 || len(plan.raw.ProxyProvider) != 0 || len(plan.raw.RuleProvider) != 0 || len(plan.raw.Proxy) != 2 {
+		t.Fatal("ordinary routing or updateable providers remained in the dedicated core")
+	}
+	if plan.params.Candidate != p.Candidate {
+		t.Fatal("the ordinary candidate configuration was modified")
 	}
 }
 
