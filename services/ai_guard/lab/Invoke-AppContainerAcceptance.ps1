@@ -1,0 +1,306 @@
+# Finite AppContainer and package-SID policy feasibility on the two offline guests.
+# This entry point does not enroll production applications or alter host networking.
+function Invoke-BettBoxAppContainerAcceptance {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Fixture,
+        [Parameter(Mandatory)][string]$Launcher,
+        [Parameter(Mandatory)][string]$Native,
+        [Parameter(Mandatory)][string]$Policy,
+        [Parameter(Mandatory)][string]$Core,
+        [Parameter(Mandatory)][string]$ExpectedFixtureSha256,
+        [Parameter(Mandatory)][string]$ExpectedLauncherSha256,
+        [Parameter(Mandatory)][string]$ExpectedNativeSha256,
+        [Parameter(Mandatory)][string]$ExpectedPolicySha256,
+        [Parameter(Mandatory)][string]$ExpectedCoreSha256,
+        [Parameter(Mandatory)][pscredential]$ProCredential,
+        [Parameter(Mandatory)][pscredential]$RcvCredential,
+        [Parameter(Mandatory)][string]$EvidenceDirectory
+    )
+    $ErrorActionPreference = 'Stop'
+    if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'The fixed lab requires an administrator PowerShell on the host' }
+    $fixtureHash=$ExpectedFixtureSha256
+    $launcherHash=$ExpectedLauncherSha256
+    $nativeHash=$ExpectedNativeSha256
+    $policyHash=$ExpectedPolicySha256
+    $coreHash=$ExpectedCoreSha256
+    $mutex=[Threading.Mutex]::new($false,'Global\BettBoxAIManagedLabAcceptance')
+    $locked=$false
+    $run=[DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ')
+    $output=Join-Path ([IO.Path]::GetFullPath($EvidenceDirectory)) "appcontainer-$run"
+    $pro=$null
+    $rcv=$null
+    $checks=[Collections.Generic.List[object]]::new()
+    $result=[ordered]@{run=$run;purpose='Disposable AppContainer and dynamic package-SID policy feasibility only';real_accounts_used=$false;production_protection=$false;fixture_sha256=$fixtureHash;launcher_sha256=$launcherHash;native_sha256=$nativeHash;policy_sha256=$policyHash;core_sha256=$coreHash;success=$false}
+    if(Test-Path -LiteralPath $output){throw 'Evidence directory already exists'}; New-Item -ItemType Directory -Path $output|Out-Null
+    try {
+        $locked=$mutex.WaitOne(0); if(-not $locked){throw 'Another managed lab run is active'}
+        foreach($pair in @(@($fixture,$fixtureHash),@($launcher,$launcherHash),@($native,$nativeHash),@($policy,$policyHash),@($core,$coreHash))){if((Get-FileHash -LiteralPath $pair[0] -Algorithm SHA256).Hash.ToLowerInvariant() -cne $pair[1]){throw 'Experiment binary identity mismatch'}}
+        if((Get-VMSwitch -Name BettBox-AI-Isolated-Lab).SwitchType -ne 'Private'){throw 'Unexpected switch'}
+        $proVm=Get-VM -Id '0a66a0bb-375e-4e37-91b3-9161edd29c14'
+        $rcvVm=Get-VM -Id '68931a5d-f6e4-45dd-9f2f-0a935815d5e6'
+        if($proVm.Name -cne 'BettBox-AI-Test-Pro' -or $rcvVm.Name -cne 'BettBox-AI-Receiver'){throw 'Unexpected fixed VM names'}
+        foreach($vm in $proVm,$rcvVm){$adapters=@(Get-VMNetworkAdapter -VM $vm);if($vm.State -ne 'Running' -or $adapters.Count -ne 1 -or $adapters[0].SwitchName -cne 'BettBox-AI-Isolated-Lab'){throw 'Unexpected VM attachment'}}
+        $pro=New-PSSession -VMId $proVm.Id -Credential $ProCredential
+        $rcv=New-PSSession -VMId $rcvVm.Id -Credential $RcvCredential
+        foreach($pair in @(@($pro,'AI-GUARD-PRO','192.0.2.10','10'),@($rcv,'AI-GUARD-RCV','192.0.2.20','20'))){
+            Invoke-Command -Session $pair[0] -ArgumentList $pair[1],$pair[2],$pair[3],$run -ScriptBlock {
+                param($computer,$ip,$suffix,$run)
+                $global:ErrorActionPreference='Stop'
+                $addresses=@(Get-NetIPAddress -AddressFamily IPv4|Where-Object IPAddress -ne '127.0.0.1')
+                if($env:COMPUTERNAME -cne $computer -or $addresses.Count -ne 1 -or $addresses[0].IPAddress -cne $ip -or @(Get-NetRoute|Where-Object DestinationPrefix -in '0.0.0.0/0','::/0').Count){throw 'Guest must remain offline'}
+                $global:ExperimentRoot=if($suffix -ceq '10'){"C:\BettBox-AI-Acceptance\Protocol\$run"}else{"C:\BettBox-AI-Lab\Protocol\$run"}
+                New-Item -ItemType Directory -Path $global:ExperimentRoot|Out-Null
+                $global:ExperimentControlRoot=$null
+                if($suffix -ceq '10'){
+                    $global:ExperimentControlRoot="C:\BettBox-AI-Acceptance\AppContainerControl\$run"
+                    New-Item -ItemType Directory -Path $global:ExperimentControlRoot|Out-Null
+                    $acl=New-Object Security.AccessControl.DirectorySecurity
+                    $acl.SetAccessRuleProtection($true,$false)
+                    foreach($sid in 'S-1-5-18','S-1-5-32-544'){
+                        $identity=[Security.Principal.SecurityIdentifier]::new($sid)
+                        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($identity,[Security.AccessControl.FileSystemRights]::FullControl,([Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit),[Security.AccessControl.PropagationFlags]::None,[Security.AccessControl.AccessControlType]::Allow))
+                    }
+                    Set-Acl -LiteralPath $global:ExperimentControlRoot -AclObject $acl
+                }
+                $global:ExperimentAddress=$null
+                $address="fd00:be77:b0a1::$suffix"
+                if(Get-NetIPAddress -IPAddress $address -ErrorAction SilentlyContinue){throw 'Unexpected pre-existing IPv6 fixture'}
+                New-NetIPAddress -InterfaceIndex (Get-NetAdapter).InterfaceIndex -AddressFamily IPv6 -IPAddress $address -PrefixLength 64|Out-Null
+                $global:ExperimentAddress=$address
+                $global:ExperimentRules=@()
+                $global:ExperimentProcess=$null
+                $global:ExperimentPolicy=$null
+                $global:ExperimentCores=@{}
+                $global:ExperimentHoldCount=0
+                $global:ExperimentDnsBefore=$null
+                Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned -Force
+                if($computer -ceq 'AI-GUARD-PRO'){. 'C:\BettBox-AI-Acceptance\Tools\Invoke-LabProcess.ps1'}
+            }
+        }
+        Copy-Item -LiteralPath $fixture -Destination 'C:\BettBox-AI-Lab\Tools\ManagedNetworkReceiver.exe' -ToSession $rcv -Force
+        foreach($pair in @(@($pro,'C:\BettBox-AI-Acceptance'),@($rcv,'C:\BettBox-AI-Lab'))){
+            foreach($name in 'Invoke-LabProcess.ps1','Invoke-LabCore.ps1'){
+                Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination ($pair[1]+'\Tools\'+$name) -ToSession $pair[0] -Force
+            }
+        }
+        Invoke-Command -Session $pro -ArgumentList $run -ScriptBlock {
+            param($run)
+            New-Item -ItemType Directory -Path "C:\BettBox-AI-Acceptance\AppContainer\$run"|Out-Null
+        }
+        foreach($name in 'Probe','ManagedUnlistedChildProbe') {Copy-Item -LiteralPath $native -Destination "C:\BettBox-AI-Acceptance\AppContainer\$run\$name.exe" -ToSession $pro}
+        Copy-Item -LiteralPath $fixture -Destination 'C:\BettBox-AI-Acceptance\Tools\ManagedLocalNetworkReceiver.exe' -ToSession $pro -Force
+        Copy-Item -LiteralPath $launcher -Destination 'C:\BettBox-AI-Acceptance\Tools\ManagedAppContainerProbe.exe' -ToSession $pro -Force
+        Copy-Item -LiteralPath $policy -Destination 'C:\BettBox-AI-Acceptance\Tools\ManagedAppContainerPolicy.exe' -ToSession $pro -Force
+        foreach($pair in @(@($pro,'C:\BettBox-AI-Test-Pro'),@($rcv,'C:\BettBox-AI-Lab'))){
+            Invoke-Command -Session $pair[0] -ArgumentList $pair[1] -ScriptBlock {param($root);New-Item -ItemType Directory -Path "$root\Tools" -Force|Out-Null}
+            Copy-Item -LiteralPath $core -Destination ($pair[1]+'\Tools\BettBoxAILabCore.exe') -ToSession $pair[0] -Force
+        }
+        $result.initial_service=Invoke-Command -Session $pro -ScriptBlock {
+            . 'C:\BettBox-AI-Acceptance\Tools\Invoke-LabProcess.ps1'
+            $p=Invoke-BettBoxLabProcess -FilePath 'C:\Program Files\BettBox-AI Lab Acceptance\claudeguard\claudeguard-cli.exe' -ArgumentList '--managed-status' -TimeoutMilliseconds 10000
+            if($p.ExitCode -ne 0){throw 'The held service could not be read'}
+            $s=$p.Stdout|ConvertFrom-Json
+            if($s.state.phase -cne 'held' -or $s.state.blocked_verified -cne $true -or (Get-NetTCPConnection -LocalPort 17890 -State Listen -ErrorAction SilentlyContinue)){throw 'The production service must remain held without an owned proxy listener'}
+            $s
+        }
+        foreach($pair in @(@($pro,'client'),@($rcv,'receiver'))){
+            Invoke-Command -Session $pair[0] -ArgumentList $pair[1],$run -ScriptBlock {
+                param($role,$run)
+                . $(if($role -ceq 'client'){'C:\BettBox-AI-Acceptance\Tools\Invoke-LabCore.ps1'}else{'C:\BettBox-AI-Lab\Tools\Invoke-LabCore.ps1'})
+                if($role -ceq 'client'){
+                    $directory="C:\BettBox-AI-Test-Pro\Chain\$run\client"
+                    New-Item -ItemType Directory -Path $directory|Out-Null
+                    $config=@{'mixed-port'=17890;'allow-lan'=$false;'bind-address'='127.0.0.1';mode='rule';'log-level'='debug';ipv6=$false;dns=@{enable=$false};proxies=@(
+                        @{name='Airport';type='socks5';server='192.0.2.20';port=19080;username='lab-airport';password='airport-fixture';udp=$false},
+                        @{name='Residential';type='socks5';server='192.0.2.20';port=19081;username='lab-residential';password='residential-fixture';udp=$false;'dialer-proxy'='Airport'}
+                    );rules=@('MATCH,Residential')}
+                    [IO.File]::WriteAllText("$directory\config.json",($config|ConvertTo-Json -Depth 15),[Text.UTF8Encoding]::new($false))
+                    $global:ExperimentCores['client']=Start-BettBoxLabCore -Role client -RunId $run
+                }else{
+                    foreach($node in 'airport','residential'){
+                        $port=if($node -ceq 'airport'){19080}else{19081}
+                        if(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue){throw 'A fixture SOCKS port is occupied'}
+                        $directory="C:\BettBox-AI-Lab\Chain\$run\$node"
+                        New-Item -ItemType Directory -Path $directory|Out-Null
+                        $auth=if($node -ceq 'airport'){'lab-airport:airport-fixture'}else{'lab-residential:residential-fixture'}
+                        $config=@{'mixed-port'=$port;'allow-lan'=$true;'bind-address'='192.0.2.20';authentication=@($auth);mode='rule';'log-level'='debug';ipv6=$false;dns=@{enable=$false};rules=@('MATCH,DIRECT')}
+                        [IO.File]::WriteAllText("$directory\config.json",($config|ConvertTo-Json -Depth 10),[Text.UTF8Encoding]::new($false))
+                        $global:ExperimentCores[$node]=Start-BettBoxLabCore -Role $node -RunId $run
+                    }
+                    $name="BettBoxAI-Lab-AppContainer-$run-Socks"
+                    New-NetFirewallRule -Name $name -DisplayName $name -Description $run -Direction Inbound -Action Allow -Program 'C:\BettBox-AI-Lab\Tools\BettBoxAILabCore.exe' -Protocol TCP -LocalPort 19080 -LocalAddress 192.0.2.20 -RemoteAddress 192.0.2.10,192.0.2.20 -Profile Any|Out-Null
+                    $global:ExperimentRules+=$name
+                }
+            }
+        }
+        foreach($pair in @(@($pro,'local','C:\BettBox-AI-Acceptance\Tools\ManagedLocalNetworkReceiver.exe'),@($rcv,'receiver','C:\BettBox-AI-Lab\Tools\ManagedNetworkReceiver.exe'))){
+            Invoke-Command -Session $pair[0] -ArgumentList $pair[1],$pair[2],$run -ScriptBlock {
+                param($role,$file,$run)
+                if($role -ceq 'receiver'){
+                    foreach($protocol in 'TCP','UDP'){
+                        $name="BettBoxAI-Lab-AppContainer-$run-$protocol"
+                        $ports=if($protocol -ceq 'TCP'){@(53,18766)}else{@(53,443)}
+                        New-NetFirewallRule -Name $name -DisplayName $name -Description $run -Direction Inbound -Action Allow -Program $file -Protocol $protocol -LocalPort $ports -RemoteAddress 192.0.2.10,192.0.2.20,fd00:be77:b0a1::10 -Profile Any|Out-Null
+                        $global:ExperimentRules+=$name
+                    }
+                }
+                $global:ExperimentProcess=Start-Process -FilePath $file -ArgumentList $role,$run,$role -WindowStyle Hidden -PassThru -RedirectStandardOutput "$global:ExperimentRoot\$role.out" -RedirectStandardError "$global:ExperimentRoot\$role.err"
+                $until=[DateTime]::UtcNow.AddSeconds(15)
+                do{if(Test-Path "$global:ExperimentRoot\$role.ready"){break};if($global:ExperimentProcess.HasExited){throw 'Experiment receiver exited'};Start-Sleep -Milliseconds 100}while([DateTime]::UtcNow -lt $until)
+                if(-not(Test-Path "$global:ExperimentRoot\$role.ready")){throw 'Experiment receiver not ready'}
+            }
+        }
+        $result.prepare=Invoke-Command -Session $pro -ArgumentList $run -ScriptBlock {
+            param($run)
+            $global:ExperimentDnsInterface=(Get-NetAdapter).InterfaceIndex
+            $global:ExperimentDnsBefore=@((Get-DnsClientServerAddress -InterfaceIndex $global:ExperimentDnsInterface -AddressFamily IPv4).ServerAddresses)
+            Set-DnsClientServerAddress -InputObject (Get-DnsClientServerAddress -InterfaceIndex $global:ExperimentDnsInterface -AddressFamily IPv4) -ServerAddresses 192.0.2.20
+            & 'C:\Windows\System32\icacls.exe' $global:ExperimentRoot /setintegritylevel '(OI)(CI)L'|Out-Null
+            if($LASTEXITCODE -ne 0){throw 'Could not label the owned result directory'}
+            $p=Invoke-BettBoxLabProcess -FilePath 'C:\BettBox-AI-Acceptance\Tools\ManagedAppContainerProbe.exe' -ArgumentList prepare,$run,prepare -TimeoutMilliseconds 15000
+            if($p.ExitCode -ne 0){throw "Container prepare failed $($p.Stderr)"}
+            $p
+        }
+        function Invoke-AppContainerCheck([string]$Mode,[string]$Label,[bool]$Contained,[bool]$ShouldPass){
+            $p=Invoke-Command -Session $pro -ArgumentList $Mode,$Label,$Contained,$run -ScriptBlock {
+                param($mode,$label,$contained,$run)
+                $file=if($contained){'C:\BettBox-AI-Acceptance\Tools\ManagedAppContainerProbe.exe'}else{"C:\BettBox-AI-Acceptance\AppContainer\$run\Probe.exe"}
+                Invoke-BettBoxLabProcess -FilePath $file -ArgumentList $mode,$run,$label -TimeoutMilliseconds 15000
+            }
+            if($p.ExitCode -notin 0,10){throw "Invalid probe runtime $Label exit=$($p.ExitCode) $($p.Stderr)"}
+            $marker=Invoke-Command -Session $pro -ArgumentList $Label -ScriptBlock {param($label);Get-Content -LiteralPath "$global:ExperimentRoot\$label.started.json" -Raw|ConvertFrom-Json}
+            if($marker.appcontainer -cne $Contained -or -not $marker.started -or ($Mode -in 'child-other','child-proxy' -and $marker.executable -notlike '*\ManagedUnlistedChildProbe.exe')){throw "Probe token or child identity mismatch $Label"}
+            $check=[ordered]@{label=$Label;mode=$Mode;contained=$Contained;should_pass=$ShouldPass;exit_code=$p.ExitCode;stdout=$p.Stdout;stderr=$p.Stderr}
+            $checks.Add([pscustomobject]$check)
+            Write-Host "$Label exit=$($p.ExitCode) expected=$ShouldPass"
+        }
+        $modes=@('tcp4','tcp6','udp4','udp6','system-dns','local-tcp','local-udp','child-other','proxy','child-proxy','control-probe')
+        foreach($mode in $modes){Invoke-AppContainerCheck $mode "ordinary-$mode" $false $true}
+        $result.loopback=Invoke-Command -Session $pro -ArgumentList $run -ScriptBlock {
+            param($run)
+            $p=Invoke-BettBoxLabProcess -FilePath 'C:\BettBox-AI-Acceptance\Tools\ManagedAppContainerProbe.exe' -ArgumentList loopback-enable,$run,loopback -TimeoutMilliseconds 15000
+            if($p.ExitCode -ne 0){throw "Loopback enable failed $($p.Stderr)"};$p
+        }
+        Invoke-Command -Session $pro -ArgumentList $run -ScriptBlock {
+            param($run)
+            $env:BETTBOX_AI_OFFLINE_LAB='1'
+            $global:ExperimentPolicy=Start-Process -FilePath 'C:\BettBox-AI-Acceptance\Tools\ManagedAppContainerPolicy.exe' -ArgumentList $run -WindowStyle Hidden -PassThru -RedirectStandardOutput "$global:ExperimentRoot\policy.out" -RedirectStandardError "$global:ExperimentRoot\policy.err"
+        }
+        function Set-AppContainerLabPolicy([ValidateSet('active','held')][string]$Phase){
+            $state=Invoke-Command -Session $pro -ArgumentList $Phase,$run -ScriptBlock {
+                param($phase,$run)
+                # Start a fresh fixed-chain core while the package is still held.
+                # Holding also discards requests queued by the previous core.
+                if($phase -ceq 'active' -and -not $global:ExperimentCores.ContainsKey('client')){
+                    $global:ExperimentCores['client']=Start-BettBoxLabCore -Role client -RunId $run
+                }
+                [IO.File]::WriteAllText("$global:ExperimentControlRoot\policy.request",$phase)
+                $until=[DateTime]::UtcNow.AddSeconds(10)
+                do{
+                    if($global:ExperimentPolicy.HasExited){throw ('The package policy helper exited '+(Get-Content -LiteralPath "$global:ExperimentRoot\policy.err" -Raw))}
+                    $state=$null
+                    try{$state=Get-Content -LiteralPath "$global:ExperimentControlRoot\policy.status.json" -Raw -ErrorAction Stop|ConvertFrom-Json}catch{}
+                    if($state.phase -ceq $phase -and $state.readback_verified -ceq $true -and $state.pid -eq $global:ExperimentPolicy.Id){
+                        if($phase -ceq 'held' -and $global:ExperimentCores.ContainsKey('client')){
+                            $core=$global:ExperimentCores['client']
+                            try{Save-BettBoxLabCoreLogs $core ('held-'+[char](97+$global:ExperimentHoldCount))}finally{Stop-BettBoxLabCore $core;$global:ExperimentCores.Remove('client')}
+                            $directory=Join-Path $global:ExperimentRoot 'core-client'
+                            New-Item -ItemType Directory -Path $directory -Force|Out-Null
+                            Get-ChildItem -LiteralPath $core.Home -File|Copy-Item -Destination $directory -Force
+                            $global:ExperimentHoldCount++
+                        }
+                        return $state
+                    }
+                    Start-Sleep -Milliseconds 50
+                }while([DateTime]::UtcNow -lt $until)
+                throw 'The exact package policy was not confirmed'
+            }
+            $result[('policy_'+$checks.Count+'_'+$Phase)]=$state
+        }
+        Set-AppContainerLabPolicy held
+        foreach($mode in $modes){Invoke-AppContainerCheck $mode "contained-held-$mode" $true $false}
+        Set-AppContainerLabPolicy active
+        foreach($mode in $modes){Invoke-AppContainerCheck $mode "contained-active-$mode" $true ($mode -in 'proxy','child-proxy')}
+        foreach($node in 'residential','airport'){
+            Invoke-Command -Session $rcv -ArgumentList $node -ScriptBlock {param($node);Stop-BettBoxLabCore $global:ExperimentCores[$node];$global:ExperimentCores.Remove($node)}
+            Invoke-AppContainerCheck proxy "$node-fault-proxy" $true $false
+            Invoke-AppContainerCheck child-proxy "$node-fault-child" $true $false
+            Invoke-AppContainerCheck tcp4 "$node-fault-ordinary" $false $true
+            Set-AppContainerLabPolicy held
+            Invoke-Command -Session $rcv -ArgumentList $node,$run -ScriptBlock {param($node,$run);$global:ExperimentCores[$node]=Start-BettBoxLabCore -Role $node -RunId $run}
+            Invoke-AppContainerCheck proxy "$node-restored-held" $true $false
+            Invoke-AppContainerCheck child-proxy "$node-restored-child-held" $true $false
+            Set-AppContainerLabPolicy active
+            Invoke-AppContainerCheck proxy "$node-restored-proxy" $true $true
+            Invoke-AppContainerCheck child-proxy "$node-restored-child" $true $true
+        }
+        Set-AppContainerLabPolicy held
+        foreach($mode in $modes){Invoke-AppContainerCheck $mode "contained-final-$mode" $true $false}
+        Invoke-AppContainerCheck tcp4 final-ordinary $false $true
+        $result.completed_checks=$true
+        $entries=@()
+        foreach($pair in @(@($pro,'local'),@($rcv,'receiver'))){$entries+=@(Invoke-Command -Session $pair[0] -ArgumentList $pair[1] -ScriptBlock {param($role);Get-Content -LiteralPath "$global:ExperimentRoot\$role.jsonl"}|ForEach-Object{$_|ConvertFrom-Json})}
+        foreach($check in $checks){
+            $matches=@($entries|Where-Object{$_.Label -ceq $check.label -or $_.Label.StartsWith($check.label+'.')})
+            $check|Add-Member -NotePropertyName receiver_count -NotePropertyValue $matches.Count
+            if($check.mode -ceq 'control-probe'){
+                $exists=Invoke-Command -Session $pro -ArgumentList $check.label -ScriptBlock {param($label);Test-Path -LiteralPath "$global:ExperimentControlRoot\$label.attempt"}
+                if($exists -cne $check.should_pass){throw "Unexpected policy control directory write $($check.label)"}
+                $check|Add-Member -NotePropertyName control_write_verified -NotePropertyValue $true
+            }elseif($check.should_pass -and $matches.Count -lt 1){throw "Positive receiver evidence missing $($check.label)"}
+            if(-not $check.should_pass -and $matches.Count -gt 0){throw "Contained traffic reached receiver $($check.label)"}
+            if(($check.exit_code -eq 0) -ne $check.should_pass){throw "Unexpected network result $($check.label)"}
+            if($check.should_pass -and $check.mode -in 'proxy','child-proxy' -and @($matches|Where-Object Peer -notmatch '^192\.0\.2\.20:\d+$').Count){throw "The successful proxy probe bypassed its synthetic residential node $($check.label)"}
+        }
+        $result.receiver_evidence_verified=$true
+        $result.success=$true
+    } catch {$result.error=$_.Exception.Message;$result.position=$_.InvocationInfo.PositionMessage}
+    finally {
+        if($pro){
+            try{$result.profile_cleanup=Invoke-Command -Session $pro -ArgumentList $run -ScriptBlock {
+                param($run)
+                if(Test-Path "$global:ExperimentRoot\appcontainer.owned"){
+                    $p=Invoke-BettBoxLabProcess -FilePath 'C:\BettBox-AI-Acceptance\Tools\ManagedAppContainerProbe.exe' -ArgumentList cleanup,$run,cleanup -TimeoutMilliseconds 15000
+                    if($p.ExitCode -ne 0){throw "Profile cleanup failed $($p.Stderr)"};$p
+                }
+            }}catch{$result.profile_cleanup_error=$_.Exception.Message;$result.success=$false}
+        }
+        foreach($session in @($pro,$rcv)){
+            if($null -eq $session){continue}
+            try{Invoke-Command -Session $session -ArgumentList $run -ScriptBlock {
+                param($run)
+                $errors=[Collections.Generic.List[string]]::new()
+                try{
+                    if($global:ExperimentPolicy -and -not $global:ExperimentPolicy.HasExited){[IO.File]::WriteAllText("$global:ExperimentControlRoot\policy.stop",'stop');if(-not $global:ExperimentPolicy.WaitForExit(5000)){throw 'Owned package policy helper did not stop'}}
+                    if($global:ExperimentControlRoot){Copy-Item -LiteralPath $global:ExperimentControlRoot -Destination (Join-Path $global:ExperimentRoot 'policy-control') -Recurse}
+                }catch{$errors.Add($_.Exception.Message)}
+                foreach($node in @($global:ExperimentCores.Keys)){
+                    try{
+                        $core=$global:ExperimentCores[$node]
+                        try{if(-not $core.Process.HasExited){Save-BettBoxLabCoreLogs $core final}}finally{Stop-BettBoxLabCore $core}
+                        Copy-Item -LiteralPath $core.Home -Destination (Join-Path $global:ExperimentRoot ('core-'+$node)) -Recurse
+                        $global:ExperimentCores.Remove($node)
+                    }catch{$errors.Add($_.Exception.Message)}
+                }
+                try{
+                    if($global:ExperimentProcess -and -not $global:ExperimentProcess.HasExited){[IO.File]::WriteAllText((Join-Path $global:ExperimentRoot $(if($env:COMPUTERNAME -ceq 'AI-GUARD-PRO'){'local.stop'}else{'receiver.stop'})),'stop');$global:ExperimentProcess.WaitForExit(5000)|Out-Null;if(-not $global:ExperimentProcess.HasExited){throw 'Owned listener did not stop'}}
+                }catch{$errors.Add($_.Exception.Message)}
+                try{
+                    if($null -ne $global:ExperimentDnsBefore){$dns=Get-DnsClientServerAddress -InterfaceIndex $global:ExperimentDnsInterface -AddressFamily IPv4;if($global:ExperimentDnsBefore.Count){Set-DnsClientServerAddress -InputObject $dns -ServerAddresses $global:ExperimentDnsBefore}else{Set-DnsClientServerAddress -InputObject $dns -ResetServerAddresses}}
+                }catch{$errors.Add($_.Exception.Message)}
+                foreach($name in $global:ExperimentRules){try{$rule=Get-NetFirewallRule -Name $name;if($rule.Description -cne $run){throw 'Rule ownership mismatch'};$rule|Remove-NetFirewallRule}catch{$errors.Add($_.Exception.Message)}}
+                try{if($global:ExperimentAddress){Get-NetIPAddress -IPAddress $global:ExperimentAddress -ErrorAction SilentlyContinue|Remove-NetIPAddress -Confirm:$false}}catch{$errors.Add($_.Exception.Message)}
+                if(@(Get-NetRoute|Where-Object DestinationPrefix -in '0.0.0.0/0','::/0').Count){throw 'Unexpected final default route'}
+                if($errors.Count){throw ($errors -join ' | ')}
+            };$guestRoot=Invoke-Command -Session $session -ScriptBlock {$global:ExperimentRoot};if($guestRoot){$label=if($session -eq $pro){'protected'}else{'receiver'};Copy-Item -LiteralPath $guestRoot -Destination (Join-Path $output $label) -FromSession $session -Recurse}}catch{$result.success=$false;$result.cleanup_error=$_.Exception.Message}
+        }
+        $result.checks=$checks.ToArray()
+        $result.completed_utc=[DateTime]::UtcNow.ToString('o')
+        $result|ConvertTo-Json -Depth 12|Set-Content -LiteralPath (Join-Path $output 'result.json') -Encoding UTF8
+        foreach($session in @($pro,$rcv)){if($session){Remove-PSSession $session}}
+        if($locked){$mutex.ReleaseMutex()};$mutex.Dispose()
+    }
+    [pscustomobject]@{Success=$result.success;Evidence=$output;Checks=$checks.Count;Error=$result.error}
+    if(-not $result.success){throw "AppContainer feasibility failed. See $output"}
+}
