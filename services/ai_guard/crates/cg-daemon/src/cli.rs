@@ -21,6 +21,7 @@ pub enum CliCommand {
     ManagedMarker,
     ManagedStatus,
     ManagedRequest,
+    ManagedLaunch,
     Check { recheck: bool },
     Restore,
     Status,
@@ -84,6 +85,7 @@ pub fn parse_args(args: &[String]) -> Result<CliArgs, String> {
             "--managed-marker" => command = Some(CliCommand::ManagedMarker),
             "--managed-status" => command = Some(CliCommand::ManagedStatus),
             "--managed-request" => command = Some(CliCommand::ManagedRequest),
+            "--managed-launch" => command = Some(CliCommand::ManagedLaunch),
             "--version" | "-V" => command = Some(CliCommand::Version),
             "--help" | "-h" => command = Some(CliCommand::Help),
             "--recheck" => {
@@ -117,6 +119,11 @@ pub fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     }
 
     let command = command.unwrap_or(CliCommand::Help);
+    if command == CliCommand::ManagedLaunch
+        && (pipe_name.is_some() || data_dir.is_some() || recheck)
+    {
+        return Err("Protected launch cannot override service, journal or recheck options".into());
+    }
     Ok(CliArgs {
         command,
         pipe_name,
@@ -163,6 +170,18 @@ pub fn run_cli_with_executor(
                 Ok(_) => run_managed_request(&pipe_name, parsed.timeout_ms, &bytes),
                 Err(_) => managed_error("Guarded request input is unavailable"),
             }
+        }
+        CliCommand::ManagedLaunch => {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            if std::io::stdin()
+                .take((crate::ipc_pipe::MAX_REQUEST_FRAME_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)
+                .is_err()
+            {
+                return managed_error("Protected launch input is unavailable");
+            }
+            run_managed_launch(&bytes)
         }
         CliCommand::Version => CliOutput {
             exit_code: 0,
@@ -499,6 +518,30 @@ fn run_managed_request(pipe_name: &str, timeout_ms: u32, bytes: &[u8]) -> CliOut
     }
 }
 
+fn run_managed_launch(bytes: &[u8]) -> CliOutput {
+    #[cfg(windows)]
+    {
+        match crate::managed_launch_win::launch(bytes) {
+            Ok(value) => CliOutput {
+                exit_code: if value.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                    0
+                } else {
+                    2
+                },
+                json: Some(value),
+                text: None,
+                stderr: None,
+            },
+            Err(message) => managed_error(&message),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = bytes;
+        managed_error("Managed application isolation requires Windows")
+    }
+}
+
 fn should_fallback_offline(err: &PipeError) -> bool {
     matches!(
         err,
@@ -694,6 +737,23 @@ pub fn run_from_env(offline_executor: &dyn RecoveryExecutor) -> i32 {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+    #[test]
+    fn managed_launch_mode_cannot_redirect_the_service_or_journal() {
+        let args = |values: &[&str]| values.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            parse_args(&args(&["--managed-launch"])).unwrap().command,
+            CliCommand::ManagedLaunch
+        );
+        for extra in [
+            vec!["--pipe", "other"],
+            vec!["--data-dir", r"C:\Other"],
+            vec!["--recheck"],
+        ] {
+            let mut values = vec!["--managed-launch"];
+            values.extend(extra);
+            assert!(parse_args(&args(&values)).is_err());
+        }
+    }
     use crate::engine_runtime::ProbeRunner;
     use crate::journal::tests::{MockRecoveryExecutor, MockRecoveryState};
     use crate::journal::{BaselineState, PlannedStep, TxKind, WalAction};

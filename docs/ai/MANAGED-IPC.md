@@ -37,8 +37,10 @@
 
 服务要求当前事务为已核验的 active 状态，再检查核心身份及 WFP 基础规则，为固定的 `BettBoxAI.Guarded.v1` 身份添加本机回环例外，随后重新检查核心、规则和固定住宅出口。任何阶段失败或超过 12 秒预算都进入故障阻断并停止旧核心。此操作不会解除整机、其他程序或其他容器的规则。
 
+启动器接入后，服务还为已登记程序的目录准备固定包 SID 的读取和执行权限，祖先目录只准备不继承的属性读取权限。路径来自已核对的当前配置，接口不能指定另一 SID，也不能要求服务授予项目写入权限。目录授权持久性和共享边界见 [隔离启动实验入口](MANAGED-LAUNCH.md)。
+
 回环例外通过系统目录的 `CheckNetIsolation.exe` 按固定 SID 单独添加，并用 `NetworkIsolationGetAppContainerConfig` 读回。它不会提交替换整张例外列表的请求。Windows 将此机制标为调试用途，真实应用兼容性仍须验收。
 
-该接口只完成服务端准备，不能把一个已经运行的普通进程转换为应用容器。用户会话中的容器创建、程序启动及退出清理仍需独立验证，当前不作为生产隔离启动入口交付。
+该接口只完成服务端准备，不能把一个已经运行的普通进程转换为应用容器。新增用户会话启动器还需要普通权限及实际服务联合验证，退出清理和应用兼容性未验收，当前不作为生产隔离启动入口交付。
 
 - [NetworkIsolationGetAppContainerConfig](https://learn.microsoft.com/en-us/windows/win32/api/networkisolation/nf-networkisolation-networkisolationgetappcontainerconfig) 用于读取回环例外。实现按文档释放每个 SID 和返回数组。

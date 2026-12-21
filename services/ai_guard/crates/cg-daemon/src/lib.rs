@@ -24,6 +24,8 @@ pub mod journal;
 pub mod managed_actor;
 pub mod managed_config;
 #[cfg(windows)]
+pub mod managed_launch_win;
+#[cfg(windows)]
 pub mod managed_runtime_win;
 pub mod protocol;
 pub mod service_win;

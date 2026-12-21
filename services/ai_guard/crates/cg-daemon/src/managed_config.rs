@@ -88,7 +88,7 @@ pub trait ManagedDriver: Send + 'static {
     fn commit_core(&mut self) -> Result<CoreProof, String>;
     fn release(&mut self, programs: &[String]) -> Result<(), String>;
     /// Enables only the fixed package's loopback access after policy readback.
-    fn prepare_isolation(&mut self) -> Result<(), String> {
+    fn prepare_isolation(&mut self, _program: &str) -> Result<(), String> {
         Err("Managed application isolation is unavailable".into())
     }
     fn lab_build(&self) -> bool;
@@ -558,7 +558,7 @@ impl<D: ManagedDriver> ManagedConfigEngine<D> {
             self.check_proof(&proof, true)?;
             self.driver.verify_policy(&programs, false)?;
             self.deadline(start)?;
-            self.driver.prepare_isolation()?;
+            self.driver.prepare_isolation(program)?;
             self.deadline(start)?;
             let proof = self.driver.read_core()?;
             self.check_proof(&proof, true)?;
@@ -832,7 +832,7 @@ mod tests {
             self.held = false;
             Ok(())
         }
-        fn prepare_isolation(&mut self) -> Result<(), String> {
+        fn prepare_isolation(&mut self, _: &str) -> Result<(), String> {
             self.step("prepare_isolation")
         }
         fn lab_build(&self) -> bool {
