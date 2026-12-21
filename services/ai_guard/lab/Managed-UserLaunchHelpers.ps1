@@ -8,7 +8,18 @@ function Assert-BettBoxManagedUserLaunchReceipt {
         [Parameter(Mandatory)][ValidateSet(0, 10)][int]$ExpectedApplicationExit
     )
     if ([Text.Encoding]::UTF8.GetByteCount([string]$ProcessResult.Stdout) -gt 262144) { throw 'The launch receipt exceeds the finite evidence size' }
-    $rows = @(([string]$ProcessResult.Stdout -split '\r?\n') | Where-Object { $_ } | ForEach-Object { $_ | ConvertFrom-Json -ErrorAction Stop })
+    $lines = @([string]$ProcessResult.Stdout -split '\r?\n')
+    if ($lines.Count -gt 256) { throw 'The launch receipt exceeds the finite line count' }
+    $rows = [Collections.Generic.List[object]]::new()
+    $pending = ''
+    foreach ($line in $lines) {
+        if (-not $pending -and -not $line.Trim()) { continue }
+        $pending += $line + "`n"
+        try { $value = ConvertFrom-Json -InputObject $pending -ErrorAction Stop } catch { continue }
+        $rows.Add($value)
+        $pending = ''
+    }
+    if ($pending.Trim()) { throw 'The launch receipt has incomplete JSON' }
     $expectedCode = if ($ExpectedApplicationExit -eq 0) { 0 } else { 2 }
     if ($rows.Count -ne 2 -or $ProcessResult.ExitCode -ne $expectedCode) { throw 'Expected the installed launcher to start and finish the fixture' }
     $start, $end = $rows

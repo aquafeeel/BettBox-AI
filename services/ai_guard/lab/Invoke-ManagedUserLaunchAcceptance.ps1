@@ -250,9 +250,9 @@ function Invoke-BettBoxManagedUserLaunchAcceptance {
             param($run)
             $input = @{program = 'C:\BettBox-AI-Acceptance\Tools\ManagedConnectionProbe.exe'; arguments = @('identity', $run, 'held-launch'); working_directory = $global:UserLaunchProject; allow_directory_access = $true} | ConvertTo-Json -Compress
             $p = Invoke-BettBoxLabUserProcess -Credential $global:UserLaunchCredential -ProfileDirectory $global:UserLaunchProfile -Operation managed-launch -LabWorkspace $global:UserLaunchProject -InputText $input
-            $rows = @($p.Stdout -split '\r?\n' | Where-Object { $_ } | ForEach-Object { $_ | ConvertFrom-Json })
-            if ($p.ExitCode -ne 2 -or $rows.Count -ne 1 -or $rows[0].status -cne 'error' -or (Test-Path -LiteralPath ($global:UserLaunchProject + '\held-launch.started.json'))) { throw 'A held ordinary-user launch must fail before application startup' }
-            [pscustomobject]@{rejected_before_application_start = $true; response = $rows[0]}
+            $response = $p.Stdout | ConvertFrom-Json -ErrorAction Stop
+            if ($p.ExitCode -ne 2 -or $response -isnot [pscustomobject] -or $response.status -cne 'error' -or (Test-Path -LiteralPath ($global:UserLaunchProject + '\held-launch.started.json'))) { throw 'A held ordinary-user launch must fail before application startup' }
+            [pscustomobject]@{rejected_before_application_start = $true; response = $response}
         }
         $result.completed_checks = $true
     } catch {

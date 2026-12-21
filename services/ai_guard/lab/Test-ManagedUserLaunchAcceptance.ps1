@@ -19,6 +19,18 @@ foreach ($code in 0, 10) {
     $r = Assert-BettBoxManagedUserLaunchReceipt -ProcessResult $p -ExpectedSid $sid -ExpectedProfile $profile -ExpectedProject $project -ExpectedApplicationExit $code
     Assert-BettBoxUserLaunch ($r.started -and $r.application_exit -eq $code) 'A matching started and exited receipt should be accepted'
 }
+$pretty = New-UserLaunchReceipt
+$objects = @($pretty.Stdout -split "`n" | ForEach-Object { $_ | ConvertFrom-Json })
+$pretty.Stdout = (($objects[0] | ConvertTo-Json -Compress) + "`n" + ($objects[1] | ConvertTo-Json))
+$parsed = Assert-BettBoxManagedUserLaunchReceipt -ProcessResult $pretty -ExpectedSid $sid -ExpectedProfile $profile -ExpectedProject $project -ExpectedApplicationExit 0
+Assert-BettBoxUserLaunch ($parsed.started) 'The real compact started event and formatted exited receipt must both parse'
+foreach ($output in @('{', '{"status":"error"}', ($pretty.Stdout + "`n{}"))) {
+    $p = New-UserLaunchReceipt
+    $p.Stdout = $output
+    $rejected = $false
+    try { $null = Assert-BettBoxManagedUserLaunchReceipt -ProcessResult $p -ExpectedSid $sid -ExpectedProfile $profile -ExpectedProject $project -ExpectedApplicationExit 0 } catch { $rejected = $true }
+    Assert-BettBoxUserLaunch $rejected 'Incomplete, error-only and extra receipts must fail'
+}
 foreach ($change in @(
     @{Field = 'appcontainer_sid'; Value = 'S-1-15-2-1'},
     @{Field = 'generation'; Value = 0},
