@@ -359,9 +359,9 @@ impl ManagedDriver for NativeManagedDriver {
         serde_json::from_value(self.call("managedState", Value::Null)?).map_err(|_| error())
     }
     fn probe(&mut self) -> Result<String, String> {
-        // A residential network failure leaves the immutable core serving
-        // ordinary applications. Transport/integrity failures are handled by
-        // the coordinator's next readback while selected applications are held.
+        // A failed probe is handled by the coordinator, which holds selected
+        // applications and terminates this managed core. Keeping it alive could
+        // replay pending application requests when the route later recovers.
         let value = self
             .core
             .as_mut()

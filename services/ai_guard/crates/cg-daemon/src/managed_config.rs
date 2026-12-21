@@ -328,32 +328,28 @@ impl<D: ManagedDriver> ManagedConfigEngine<D> {
     }
 
     fn fail_closed(&mut self, can_recover: bool) -> bool {
-        self.fail_closed_with_core(can_recover, false)
-    }
-
-    fn fail_closed_with_core(&mut self, can_recover: bool, preserve_verified_core: bool) -> bool {
         self.core_verified = false;
         self.recovery_successes = 0;
+        self.fingerprint = None;
+        self.core_committed = false;
         self.last_error="Protected applications are held while the residential route is unavailable or unverified".into();
-        let stopped = if preserve_verified_core {
-            true
-        } else {
-            self.fingerprint = None;
-            self.core_committed = false;
-            self.driver.stop_core().is_ok()
-        };
         let Some(record) = self.record.as_mut() else {
             self.blocked_verified = false;
+            let _ = self.driver.stop_core();
             return false;
         };
         record.phase = RecordPhase::Fault;
         record.recover_automatically = can_recover;
-        let marker = self.driver.set_machine_hold(record, true).is_ok();
         let programs = record.programs.clone();
-        let persisted = self.driver.persist(record).is_ok();
+        // First prevent new application traffic, then discard the old core's
+        // pending requests. A client timeout does not cancel its upstream dial.
+        // Each cleanup is attempted even when another operation fails.
         let held = self.driver.hold(&programs).is_ok()
             && self.driver.verify_policy(&programs, true).is_ok();
-        self.blocked_verified = held;
+        let stopped = self.driver.stop_core().is_ok();
+        let marker = self.driver.set_machine_hold(record, true).is_ok();
+        let persisted = self.driver.persist(record).is_ok();
+        self.blocked_verified = held && stopped;
         stopped && marker && persisted && held
     }
 
@@ -580,13 +576,11 @@ impl<D: ManagedDriver> ManagedConfigEngine<D> {
         }
         self.last_check_ms = now;
         if record.phase == RecordPhase::Active {
-            let mut preserve_verified_core = false;
             let result = (|| {
                 let record = self.record.as_ref().expect("record").clone();
                 let proof = self.driver.read_core()?;
                 self.check_proof(&proof, true)?;
                 self.driver.verify_policy(&record.programs, false)?;
-                preserve_verified_core = true;
                 let ip = self.driver.probe()?;
                 self.observed_ip = Some(ip.clone());
                 self.checked_at = Some(crate::protocol::now_unix_secs());
@@ -597,14 +591,13 @@ impl<D: ManagedDriver> ManagedConfigEngine<D> {
                 Ok::<_, String>(())
             })();
             if result.is_err() {
-                self.fail_closed_with_core(true, preserve_verified_core);
+                self.fail_closed(true);
             }
             return;
         }
         if record.phase != RecordPhase::Fault || !record.recover_automatically {
             return;
         }
-        let mut preserve_verified_core = false;
         let result = (|| {
             let record = self.record.as_ref().expect("record").clone();
             self.driver.verify_policy(&record.programs, true)?;
@@ -616,7 +609,6 @@ impl<D: ManagedDriver> ManagedConfigEngine<D> {
             }
             let proof = self.driver.read_core()?;
             self.check_proof(&proof, self.core_committed)?;
-            preserve_verified_core = true;
             let ip = self.driver.probe()?;
             self.observed_ip = Some(ip.clone());
             self.checked_at = Some(crate::protocol::now_unix_secs());
@@ -631,7 +623,7 @@ impl<D: ManagedDriver> ManagedConfigEngine<D> {
             Ok::<_, String>(())
         })();
         if result.is_err() {
-            self.fail_closed_with_core(true, preserve_verified_core);
+            self.fail_closed(true);
         }
     }
 }
@@ -938,7 +930,7 @@ mod tests {
         engine.driver.observed = Some("8.8.4.4".into());
         engine.driver.now = 10000;
         engine.tick();
-        assert!(engine.driver.held && engine.driver.core.is_some());
+        assert!(engine.driver.held && engine.driver.core.is_none());
         for now in [15000, 20000, 25000] {
             engine.driver.now = now;
             engine.tick();
@@ -956,17 +948,24 @@ mod tests {
     }
 
     #[test]
-    fn residential_outage_holds_selected_apps_without_stopping_the_ordinary_proxy_routes() {
+    fn residential_outage_verifies_the_hold_then_discards_the_old_core_before_recovery() {
         let (mut engine, receipt) = applied_engine();
         engine.verify_and_commit(&receipt).unwrap();
+        engine.driver.events.clear();
         engine.driver.fail_at = Some("probe");
         engine.driver.now = 10000;
         engine.tick();
         assert!(engine.driver.held);
         assert!(
-            engine.driver.core.is_some(),
-            "A verified immutable core must keep serving unprotected applications"
+            engine.driver.core.is_none(),
+            "A timed-out request must not remain queued in the old managed core"
         );
+        let events = &engine.driver.events;
+        let index = |name| events.iter().position(|s| s == name).unwrap();
+        assert!(index("hold") < index("verify_held"));
+        assert!(index("verify_held") < index("stop"));
+        assert!(index("stop") < index("persist"));
+        assert!(engine.fingerprint.is_none() && !engine.core_committed);
         engine.driver.fail_at = None;
         for now in [15000, 20000] {
             engine.driver.now = now;
@@ -976,6 +975,32 @@ mod tests {
         engine.driver.now = 25000;
         engine.tick();
         assert_eq!(engine.status().phase, "active");
+        assert!(engine.driver.events.iter().any(|s| s == "start"));
+    }
+
+    #[test]
+    fn fault_cleanup_attempts_both_isolation_and_core_stop_despite_each_driver_failure() {
+        for failure in ["hold", "verify_held", "stop", "machine_hold", "persist"] {
+            let (mut engine, receipt) = applied_engine();
+            engine.verify_and_commit(&receipt).unwrap();
+            engine.driver.events.clear();
+            engine.driver.fail_at = Some(failure);
+            assert!(!engine.fail_closed(true), "{failure}");
+            for attempted in ["hold", "stop", "machine_hold", "persist"] {
+                assert!(
+                    engine.driver.events.iter().any(|e| e == attempted),
+                    "{failure} {attempted}"
+                );
+            }
+            if failure == "stop" {
+                assert!(
+                    !engine.status().blocked_verified,
+                    "Unstopped old requests are unverified"
+                );
+            } else {
+                assert!(engine.driver.core.is_none(), "{failure}");
+            }
+        }
     }
 
     #[test]
