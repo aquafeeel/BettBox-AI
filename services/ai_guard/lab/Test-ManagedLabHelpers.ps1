@@ -48,6 +48,14 @@ $hash = [Security.Cryptography.SHA256]::Create()
 try { $goldenDigest = ([BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($goldenTuple)))).Replace('-', '').ToLowerInvariant() }
 finally { $hash.Dispose() }
 Assert-BettBoxManagedHelper ($request.digest -ceq $goldenDigest) 'Request digest must match the Rust tuple encoding'
+$pair = @($programs[0], 'C:\BettBox-AI-Acceptance\Tools\ManagedConnectionProbe.exe')
+$pairRequest = New-BettBoxManagedLabRequest -Candidate $candidate -Programs $pair -RequestId ('3' * 64)
+$pairTuple = '[1,"{\"proxies\":[]}","8.8.8.8",["C:\\BettBox-AI-Acceptance\\Tools\\ManagedProtectedProbe.exe","C:\\BettBox-AI-Acceptance\\Tools\\ManagedConnectionProbe.exe"]]'
+$hash = [Security.Cryptography.SHA256]::Create()
+try { $pairDigest = ([BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($pairTuple)))).Replace('-', '').ToLowerInvariant() }
+finally { $hash.Dispose() }
+Assert-BettBoxManagedHelper ($pairRequest.digest -ceq $pairDigest -and $pairRequest.program_paths.Count -eq 2) 'A connection-transition probe must be bound into the request digest'
+Assert-BettBoxManagedHelperThrows { New-BettBoxManagedLabRequest -Candidate $candidate -Programs @($programs[0], $programs[0]) } 'Duplicate executable scope must be rejected'
 $roundTrip = [Management.Automation.PSSerializer]::Deserialize([Management.Automation.PSSerializer]::Serialize($request))
 $wireRequest = (@{op = 'guarded_begin'; request = $roundTrip} | ConvertTo-Json -Compress -Depth 10) | ConvertFrom-Json
 Assert-BettBoxManagedHelper ($wireRequest.request.digest -ceq $goldenDigest -and $wireRequest.request.program_paths.Count -eq 1 -and @($wireRequest.request.PSObject.Properties).Count -eq 5) 'PowerShell Direct serialization must preserve the exact request fields'

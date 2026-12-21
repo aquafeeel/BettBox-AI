@@ -27,8 +27,10 @@ function New-BettBoxManagedLabRequest {
         [Parameter(Mandatory)][string[]]$Programs,
         [string]$RequestId = ([guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N'))
     )
-    if ($RequestId -cnotmatch '^[0-9a-f]{64}$' -or $Programs.Count -ne 1 -or
-        $Programs[0] -cne 'C:\BettBox-AI-Acceptance\Tools\ManagedProtectedProbe.exe') {
+    $allowed = @('C:\BettBox-AI-Acceptance\Tools\ManagedProtectedProbe.exe', 'C:\BettBox-AI-Acceptance\Tools\ManagedConnectionProbe.exe')
+    if ($RequestId -cnotmatch '^[0-9a-f]{64}$' -or $Programs.Count -lt 1 -or $Programs.Count -gt 2 -or
+        @($Programs | Where-Object { $_ -cnotin $allowed }).Count -or
+        @($Programs | Select-Object -Unique).Count -ne $Programs.Count) {
         throw 'Unexpected managed lab request identity or executable'
     }
     # The fixed fixture is ASCII. Scalar JSON encoding matches serde_json without
@@ -38,7 +40,7 @@ function New-BettBoxManagedLabRequest {
     }
     $null = $Candidate | ConvertFrom-Json -ErrorAction Stop
     $candidateJson = ConvertTo-Json -InputObject ([string]$Candidate) -Compress
-    $programJson = ConvertTo-Json -InputObject ([string]$Programs[0]) -Compress
+    $programJson = @($Programs | ForEach-Object { ConvertTo-Json -InputObject ([string]$_) -Compress }) -join ','
     $tuple = '[1,' + $candidateJson + ',"8.8.8.8",[' + $programJson + ']]'
     $sha = [Security.Cryptography.SHA256]::Create()
     try { $digest = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($tuple)))).Replace('-', '').ToLowerInvariant() }
