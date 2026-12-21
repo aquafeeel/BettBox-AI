@@ -217,7 +217,7 @@ function Invoke-BettBoxAppContainerAcceptance {
             $global:ExperimentPolicy=Start-Process -FilePath 'C:\BettBox-AI-Acceptance\Tools\ManagedAppContainerPolicy.exe' -ArgumentList $run -WindowStyle Hidden -PassThru -RedirectStandardOutput "$global:ExperimentRoot\policy.out" -RedirectStandardError "$global:ExperimentRoot\policy.err"
         }}
         function Set-AppContainerLabPolicy([ValidateSet('active','held')][string]$Phase){
-            $state=Invoke-Command -Session $pro -ArgumentList $Phase,$run,[bool]$PersistentPolicy -ScriptBlock {
+            $state=Invoke-Command -Session $pro -ArgumentList $Phase,$run,([bool]$PersistentPolicy) -ScriptBlock {
                 param($phase,$run,$persistent)
                 # Start a fresh fixed-chain core while the package is still held.
                 # Holding also discards requests queued by the previous core.
