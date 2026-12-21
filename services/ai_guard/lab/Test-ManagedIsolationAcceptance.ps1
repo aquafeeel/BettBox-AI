@@ -8,6 +8,19 @@ $launcher = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'ManagedAppContainer
 Assert-BettBoxIsolationRunner ($launcher.Contains('BettBoxAI.Guarded.v1') -and $launcher.Contains('service-')) 'The lab launcher needs an explicit fixed service-profile mode'
 $runner = Join-Path $PSScriptRoot 'Invoke-ManagedIsolationAcceptance.ps1'
 $text = [IO.File]::ReadAllText($runner)
+. (Join-Path $PSScriptRoot 'Managed-LabHelpers.ps1')
+$evidencePath = Join-Path ([IO.Path]::GetTempPath()) ('BettBoxAI-utf8-evidence-' + [guid]::NewGuid().ToString('N') + '.json')
+try {
+    $message = [string][char]0x51fa + [char]0x73b0 + ' Windows PowerShell ' + [char]0x9519 + [char]0x8bef
+    [IO.File]::WriteAllText($evidencePath, ('{"success":true,"last_transport_error":"' + $message + '"}'), [Text.UTF8Encoding]::new($false, $true))
+    $evidence = Read-BettBoxManagedLabJson -LiteralPath $evidencePath
+    Assert-BettBoxIsolationRunner ($evidence.success -and $evidence.last_transport_error -ceq $message) 'UTF-8 evidence must preserve non-ASCII errors on both PowerShell versions'
+    [IO.File]::WriteAllBytes($evidencePath, [byte[]]@(0x7b, 0x22, 0x78, 0x22, 0x3a, 0x22, 0xff, 0x22, 0x7d))
+    $invalidRejected = $false
+    try { $null = Read-BettBoxManagedLabJson -LiteralPath $evidencePath } catch { $invalidRejected = $true }
+    Assert-BettBoxIsolationRunner $invalidRejected 'Malformed UTF-8 evidence must be rejected'
+} finally { Remove-Item -LiteralPath $evidencePath -ErrorAction SilentlyContinue }
+Assert-BettBoxIsolationRunner ($text.Contains('Read-BettBoxManagedLabJson -LiteralPath $ManagedEvidence')) 'The prior service evidence must use the explicit UTF-8 reader'
 $tokens = $null
 $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($runner, [ref]$tokens, [ref]$errors)

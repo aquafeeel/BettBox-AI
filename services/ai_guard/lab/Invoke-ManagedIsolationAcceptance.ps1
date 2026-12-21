@@ -28,7 +28,7 @@ function Invoke-BettBoxManagedIsolationAcceptance {
     . (Join-Path $PSScriptRoot '..\package-lab-windows.ps1')
     $bundle = Test-BettBoxAILabBundle -Directory $ApplicationDirectory
     $fixtureCoreSha256 = (Get-FileHash -LiteralPath (Join-Path $bundle.Root 'BettboxCore.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
-    $prior = Get-Content -LiteralPath $ManagedEvidence -Raw | ConvertFrom-Json
+    $prior = Read-BettBoxManagedLabJson -LiteralPath $ManagedEvidence
     if ($bundle.Manifest.source_commit -cne $ExpectedSourceCommit -or -not $prior.success -or $prior.source_commit -cne $ExpectedSourceCommit -or -not $prior.receiver_evidence_verified -or -not $prior.final_status.state.blocked_verified) { throw 'A successful matching service acceptance with final hold is required' }
     foreach ($pair in @(@($Fixture, $ExpectedFixtureSha256), @($Launcher, $ExpectedLauncherSha256), @($Native, $ExpectedNativeSha256), @($ReadHelper, $ExpectedReadHelperSha256), @($NodeBinary, $ExpectedNodeSha256))) {
         if ($pair[1] -cnotmatch '^[0-9a-f]{64}$' -or (Get-FileHash -LiteralPath $pair[0] -Algorithm SHA256).Hash.ToLowerInvariant() -cne $pair[1]) { throw 'Experiment binary identity mismatch' }

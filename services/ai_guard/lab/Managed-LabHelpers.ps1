@@ -1,4 +1,13 @@
 # Validation and read-only connection/checkpoint lookup for the fixed managed-service lab.
+function Read-BettBoxManagedLabJson {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$LiteralPath)
+    $file = Get-Item -LiteralPath $LiteralPath -ErrorAction Stop
+    if ($file.PSIsContainer -or $file.Length -gt 16MB) { throw 'Unexpected managed lab JSON evidence size' }
+    $utf8 = [Text.UTF8Encoding]::new($false, $true)
+    [IO.File]::ReadAllText($file.FullName, $utf8) | ConvertFrom-Json -ErrorAction Stop
+}
+
 function Wait-BettBoxManagedLabSession {
     [CmdletBinding()]
     param(
