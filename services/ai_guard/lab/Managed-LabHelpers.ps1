@@ -1,0 +1,85 @@
+# Pure helpers shared by the managed-service lab runner and its local checks.
+function New-BettBoxManagedLabRequest {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Candidate,
+        [Parameter(Mandatory)][string[]]$Programs,
+        [string]$RequestId = ([guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N'))
+    )
+    if ($RequestId -cnotmatch '^[0-9a-f]{64}$' -or $Programs.Count -ne 1 -or
+        $Programs[0] -cne 'C:\BettBox-AI-Acceptance\Tools\ManagedProtectedProbe.exe') {
+        throw 'Unexpected managed lab request identity or executable'
+    }
+    # The fixed fixture is ASCII. Scalar JSON encoding matches serde_json without
+    # serializing PowerShell's extended array properties on Windows PowerShell.
+    if ($Candidate -match '[^\x09\x0a\x0d\x20-\x7e]' -or $Candidate -match "[<>&']") {
+        throw 'Only the checked-in ASCII lab candidate is accepted'
+    }
+    $null = $Candidate | ConvertFrom-Json -ErrorAction Stop
+    $candidateJson = ConvertTo-Json -InputObject ([string]$Candidate) -Compress
+    $programJson = ConvertTo-Json -InputObject ([string]$Programs[0]) -Compress
+    $tuple = '[1,' + $candidateJson + ',"8.8.8.8",[' + $programJson + ']]'
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $digest = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($tuple)))).Replace('-', '').ToLowerInvariant() }
+    finally { $sha.Dispose() }
+    return [pscustomobject]@{ id = $RequestId; candidate_json = $Candidate; expected_ip = '8.8.8.8'; program_paths = $Programs; digest = $digest }
+}
+
+function Assert-BettBoxManagedLabReceipt {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$Response,
+        [Parameter(Mandatory)]$Request,
+        [Parameter(Mandatory)][ValidateSet('blocked', 'applied', 'committed')][string]$Phase,
+        [string]$BootId,
+        [long]$Generation = 0
+    )
+    $receipt = $Response.receipt
+    if ($Response.status -cne 'guarded_receipt' -or $null -eq $receipt -or
+        $receipt.request_id -cne $Request.id -or $receipt.digest -cne $Request.digest -or
+        $receipt.phase -cne $Phase -or -not $receipt.service_boot_id -or $receipt.generation -lt 1 -or
+        ($BootId -and $receipt.service_boot_id -cne $BootId) -or
+        ($Generation -gt 0 -and $receipt.generation -ne $Generation)) {
+        throw 'Managed service receipt did not match the current transaction'
+    }
+    return [pscustomobject]@{request_id = [string]$receipt.request_id; digest = [string]$receipt.digest; service_boot_id = [string]$receipt.service_boot_id; generation = [long]$receipt.generation; phase = [string]$receipt.phase}
+}
+
+function Assert-BettBoxManagedLabNetwork {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$ComputerName,
+        [Parameter(Mandatory)][string]$ExpectedName,
+        [Parameter(Mandatory)][string]$ExpectedAddress,
+        [AllowEmptyCollection()][object[]]$Routes,
+        [Parameter(Mandatory)][object[]]$Addresses
+    )
+    if ($ExpectedName -cnotin @('AI-GUARD-PRO', 'AI-GUARD-RCV') -or
+        ($ExpectedName -ceq 'AI-GUARD-PRO' -and $ExpectedAddress -cne '192.0.2.10') -or
+        ($ExpectedName -ceq 'AI-GUARD-RCV' -and $ExpectedAddress -cne '192.0.2.20')) {
+        throw 'Unexpected lab network identity'
+    }
+    $ips = @($Addresses | Where-Object { $_.IPAddress -ne '127.0.0.1' })
+    if ($ComputerName -cne $ExpectedName -or
+        @($Routes | Where-Object { $_.DestinationPrefix -in '0.0.0.0/0', '::/0' }).Count -ne 0 -or
+        $ips.Count -ne 1 -or $ips[0].IPAddress -cne $ExpectedAddress -or $ips[0].PrefixLength -ne 24) {
+        throw 'The disposable guest is not on its fixed offline network'
+    }
+}
+
+function Assert-BettBoxManagedLabEvidence {
+    [CmdletBinding()]
+    param(
+        [AllowEmptyCollection()][object[]]$Entries,
+        [Parameter(Mandatory)][object[]]$Checks
+    )
+    foreach ($check in $Checks) {
+        if ($check.Label -cnotmatch '^[a-z][a-z0-9-]+$') { throw 'Invalid managed probe label' }
+        $matches = @($Entries | Where-Object { $_.Request -ceq ('GET /' + $check.Label + ' HTTP/1.1') })
+        if ($check.ShouldPass) {
+            if ($matches.Count -ne 1) { throw "Expected exactly one receiver request for $($check.Label)" }
+            $peer = if ($check.Protected) { '^192\.0\.2\.20:\d+$' } else { '^192\.0\.2\.10:\d+$' }
+            if ($matches[0].Peer -notmatch $peer) { throw "Unexpected receiver peer for $($check.Label)" }
+        } elseif ($matches.Count -ne 0) { throw "A blocked request reached the receiver for $($check.Label)" }
+    }
+}

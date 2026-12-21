@@ -133,6 +133,40 @@ try {
 
 ## 已完成的实测
 
+### 服务管理闭环的新验收入口
+
+`88165fb` 接入了服务拥有的代理核心、配置事务、WFP 和加密恢复状态。旧版实测与下面的新入口分别记录，不能互相替代。
+
+`Invoke-ManagedServiceAcceptance.ps1` 为有限的一次性宿主机管理员流程，不创建计划任务或常驻管理接口。它固定核对两台来宾的 VM ID、名称、私有交换机、地址与默认路由。传入的安装包必须具有明确 SHA256，后端清单必须标记为干净实验构建。
+
+该流程需要显式传入 `-ResetDisposableGuest`。它先为保护来宾创建并核验 `Managed-Before-时间戳` 检查点，保存恢复标识，然后恢复现有 `Clean-Windows-Offline-Test-Binaries` 检查点。只恢复及重启指定的一次性保护来宾，宿主机保持运行。接收来宾已有端口或核心占用时退出，不批量清理旧进程。
+
+```powershell
+& ./services/ai_guard/lab/Test-ManagedLabHelpers.ps1
+& ./services/ai_guard/lab/Test-ManagedServiceAcceptance.ps1
+& ./services/ai_guard/lab/Invoke-ManagedServiceAcceptance.ps1 `
+    -Installer $labInstaller `
+    -InstallerSha256 $verifiedInstallerSha256 `
+    -ApplicationDirectory ./build/windows/x64/runner/Release `
+    -ProtectedCredential $protectedCredential `
+    -ReceiverCredential $receiverCredential `
+    -OutputDirectory $evidenceDirectory `
+    -ResetDisposableGuest
+```
+
+新入口执行以下检查。
+
+- 静默安装独立实验包，逐文件校验后端，确认安装程序未自动注册服务，再调用产品的受限服务安装入口。
+- 通过真实 CLI 与服务管道执行阻断、应用、核验和提交，检查事务回执的请求、摘要、代次和服务启动标识。
+- 提交前受保护探针不能直连或访问回环代理，未保护探针可直连。提交后受保护探针只能通过固定双跳访问。
+- 分别停止住宅和前置模拟节点，检查故障后的首条测试请求失败、状态转为已核验阻断、未保护探针继续成功。恢复原节点后等待服务核验再放行。
+- 接收器把合成 trace 从 `8.8.8.8` 改为 `1.1.1.1`，确认服务识别出口不符并保持阻断。恢复原合成值后重新核验。两个地址仅出现在 HTTP 响应文本中，没有访问它们。
+- 分别终止指定路径的受管核心和保护服务，检查首条请求、直连阻断、普通程序对照和自动恢复。只重启保护来宾，核对启动时间变化与持久保护。
+- 最后取消当前事务并实测完整阻断，保留保护服务、WFP 和加密状态。只清理本轮拥有的接收作业、核心与入站放行规则。
+- 接收器日志必须逐条支持所有正向请求、来源地址和阻断请求。证据包括安装日志、逐次 curl 输出、服务状态、核心日志及 `result.json`。
+
+本轮的 22 项纯辅助函数检查和 27 项运行器结构检查已在 PowerShell 7.7 与 Windows PowerShell 5.1 通过。结构检查不能证明操作系统中的实际保护效果。新入口尚因宿主机权限受阻而未实跑，首次界面向导、完整协议、已有连接、休眠恢复及飞书真实送达仍待独立验收。
+
 2026-12-20 在上述两台来宾执行，原始证据保存在本机仓库外的 `F:\VirtualMachines\BettBox-AI-Setup`。
 
 | 验收 | 结果 | 证据 |

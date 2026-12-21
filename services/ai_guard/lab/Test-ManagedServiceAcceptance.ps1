@@ -1,0 +1,55 @@
+$ErrorActionPreference = 'Stop'
+$count = 0
+function Assert-BettBoxManagedRunner([bool]$Condition, [string]$Message) {
+    if (-not $Condition) { throw $Message }
+    $script:count++
+}
+$runner = Join-Path $PSScriptRoot 'Invoke-ManagedServiceAcceptance.ps1'
+$receiver = Join-Path $PSScriptRoot 'managed-receiver.ps1'
+$text = [IO.File]::ReadAllText($runner)
+$tokens = $null
+$errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile($runner, [ref]$tokens, [ref]$errors)
+Assert-BettBoxManagedRunner ($errors.Count -eq 0) 'Managed runner syntax must parse'
+$null = [Management.Automation.Language.Parser]::ParseFile($receiver, [ref]$tokens, [ref]$errors)
+Assert-BettBoxManagedRunner ($errors.Count -eq 0) 'Managed receiver syntax must parse'
+$script:unexpectedCalls = 0
+function Get-VM { $script:unexpectedCalls++; throw 'Dot sourcing must be passive' }
+function Checkpoint-VM { $script:unexpectedCalls++; throw 'Dot sourcing must be passive' }
+function Restore-VMSnapshot { $script:unexpectedCalls++; throw 'Dot sourcing must be passive' }
+try { . $runner } finally {
+    Remove-Item Function:\Get-VM
+    Remove-Item Function:\Checkpoint-VM
+    Remove-Item Function:\Restore-VMSnapshot
+}
+Assert-BettBoxManagedRunner ($script:unexpectedCalls -eq 0) 'Importing a runner must not touch Hyper-V'
+Assert-BettBoxManagedRunner ($null -ne (Get-Command Invoke-BettBoxManagedServiceAcceptance -CommandType Function)) 'Runner function must be available after passive import'
+Assert-BettBoxManagedRunner ($text.Contains("'0a66a0bb-375e-4e37-91b3-9161edd29c14'") -and $text.Contains("'68931a5d-f6e4-45dd-9f2f-0a935815d5e6'")) 'Both VM IDs must be pinned'
+Assert-BettBoxManagedRunner ($text.Contains("'BettBox-AI-Test-Pro'") -and $text.Contains("'BettBox-AI-Receiver'") -and $text.Contains("'Private'")) 'VM names and private switch must be checked'
+Assert-BettBoxManagedRunner ($text.IndexOf('if (-not $RestoreCleanDisposableGuest)') -lt $text.IndexOf('Checkpoint-VM -VM $proVm')) 'A reset must require explicit opt-in before VM mutation'
+Assert-BettBoxManagedRunner ($text.IndexOf("'preserved-state.json'") -lt $text.IndexOf('Restore-VMSnapshot -VMSnapshot')) 'Preservation evidence must be written before restoring'
+Assert-BettBoxManagedRunner ($text.IndexOf('if ($preservedItems.Count -ne 1)') -lt $text.IndexOf('Restore-VMSnapshot -VMSnapshot')) 'A preservation checkpoint must be verified before restoring'
+Assert-BettBoxManagedRunner ($text.Contains("'Clean-Windows-Offline-Test-Binaries'")) 'Only the known clean baseline may be restored'
+Assert-BettBoxManagedRunner ($text.Contains('ExpectedInstallerSha256') -and $text.Contains('Guest installer hash mismatch') -and $text.Contains('Installed backend file hash mismatch')) 'The installer and copied backend need independent hash checks'
+Assert-BettBoxManagedRunner ($text -notmatch '(?i)New-ScheduledTask|Register-ScheduledTask|schtasks|Invoke-Expression|scriptblock\]::Create|Remove-VMSnapshot|Remove-VM\s|Set-VMNetworkAdapter|Set-VMSwitch|Set-NetRoute|Remove-NetRoute') 'Runner must not create persistent tasks, accept executable callbacks, or weaken lab isolation'
+$sensitive = @('New-NetFirewallRule', 'Remove-NetFirewallRule', 'Stop-Process', 'Stop-Job', 'Start-Job', 'Set-ExecutionPolicy')
+$commands = @($ast.FindAll({ param($node) $node -is [Management.Automation.Language.CommandAst] }, $true))
+foreach ($command in $commands) {
+    if ($command.GetCommandName() -notin $sensitive) { continue }
+    $insideRemote = $false
+    $parent = $command.Parent
+    while ($null -ne $parent) {
+        if ($parent -is [Management.Automation.Language.CommandAst] -and $parent.GetCommandName() -eq 'Invoke-Command') { $insideRemote = $true; break }
+        $parent = $parent.Parent
+    }
+    Assert-BettBoxManagedRunner $insideRemote ("Network and process mutations must be confined to a guest $($command.GetCommandName())")
+}
+Assert-BettBoxManagedRunner ($text.Contains('if ($rule.Description -cne $run -or $rule.DisplayName -cne $name)')) 'Receiver rule cleanup must verify this run owns the rule'
+Assert-BettBoxManagedRunner ($text.Contains('Wait-ManagedLabPhase recovering') -and $text.Contains('Wait-ManagedLabPhase active')) 'Recovery must use verified service readback'
+Assert-BettBoxManagedRunner ($text.Contains('core-crash-first') -and $text.Contains('service-crash-first') -and $text.Contains('"$role-first-request"')) 'Fault cases must probe the first request after explicit local termination'
+Assert-BettBoxManagedRunner ($text.Contains('changed-ip-held') -and $text.Contains("'1.1.1.1'")) 'Synthetic changed-exit hold must be covered'
+Assert-BettBoxManagedRunner ($text.Contains('final-held-proxy') -and $text.Contains('final-held-direct') -and $text.Contains('final-ordinary')) 'Final hold needs real traffic and an ordinary positive control'
+Assert-BettBoxManagedRunner ($text.Contains('Assert-BettBoxManagedLabEvidence -Entries $entries -Checks $checks.ToArray()')) 'Receiver evidence must confirm both positive and blocked requests'
+$receiverText = [IO.File]::ReadAllText($receiver)
+Assert-BettBoxManagedRunner ($receiverText.Contains("'192.0.2.20'") -and $receiverText.Contains("'AI-GUARD-RCV'") -and $receiverText.Contains("@('8.8.8.8', '1.1.1.1')")) 'Receiver must stay fixed to offline synthetic data'
+Write-Output "$count managed service runner checks passed"
