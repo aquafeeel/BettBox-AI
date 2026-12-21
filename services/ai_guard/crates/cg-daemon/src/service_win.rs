@@ -114,14 +114,18 @@ pub fn validate_managed_service_install_path(
 ) -> Result<(), String> {
     let canonical = std::fs::canonicalize(exe_path)
         .map_err(|_| "Managed protection must be installed from Program Files".to_string())?;
+    let under_program_files = program_files
+        .iter()
+        .filter(|root| !crate::journal::has_reparse_point_in_chain(root))
+        .filter_map(|root| std::fs::canonicalize(root).ok())
+        .any(|root| canonical.starts_with(&root) && canonical != root);
     if !canonical
         .file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| name.eq_ignore_ascii_case("claudeguard-daemon.exe"))
+        || crate::journal::has_reparse_point_in_chain(exe_path)
         || crate::journal::has_reparse_point_in_chain(&canonical)
-        || !program_files
-            .iter()
-            .any(|root| canonical.starts_with(root) && canonical != *root)
+        || !under_program_files
     {
         return Err(
             "Managed protection must be installed from a non-reparse Program Files directory"
@@ -992,8 +996,18 @@ mod tests {
         for resource in ["ASN.mmdb", "BundleMRS.7z", "geoip.metadb", "GeoSite.dat"] {
             std::fs::write(bundle.join("resources").join(resource), b"fixture").unwrap();
         }
-        let program_files = std::fs::canonicalize(program_files).unwrap();
         assert!(validate_managed_service_install_path(&daemon, &[program_files.clone()]).is_ok());
+        let canonical_program_files = std::fs::canonicalize(&program_files).unwrap();
+        assert!(validate_managed_service_install_path(&daemon, &[canonical_program_files.clone()]).is_ok());
+        let linked_program_files = temp.path().join("Program Files Alias");
+        if std::os::windows::fs::symlink_dir(&program_files, &linked_program_files).is_ok() {
+            let daemon_through_link = linked_program_files
+                .join("BettBoxAI")
+                .join("claudeguard")
+                .join("claudeguard-daemon.exe");
+            assert!(validate_managed_service_install_path(&daemon_through_link, &[program_files.clone()]).is_err());
+            assert!(validate_managed_service_install_path(&daemon, &[linked_program_files]).is_err());
+        }
 
         std::fs::remove_file(bundle.join("resources").join("GeoSite.dat")).unwrap();
         assert!(validate_managed_service_install_path(&daemon, &[program_files]).is_err());
