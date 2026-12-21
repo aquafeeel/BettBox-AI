@@ -457,6 +457,73 @@ struct OwnedDesktop {
     desktop: HDESK,
     name: Vec<u16>,
 }
+
+fn owned_desktop_path(station: &str, unique: &str) -> Result<String, String> {
+    if station.is_empty()
+        || station.len() > 256
+        || station.contains(['\\', '/', '\0'])
+        || unique.is_empty()
+        || unique.len() > 120
+        || !unique
+            .bytes()
+            .all(|value| value.is_ascii_alphanumeric() || matches!(value, b'-' | b'_'))
+    {
+        return Err("Invalid isolated desktop identity".into());
+    }
+    Ok(format!("{station}\\BettBoxAI-{unique}"))
+}
+
+fn window_station_name(station: HWINSTA) -> Result<String, String> {
+    let mut needed = 0;
+    let _ = unsafe {
+        GetUserObjectInformationW(HANDLE(station.0), UOI_NAME, None, 0, Some(&mut needed))
+    };
+    if !(4..=65_536).contains(&needed) || needed % 2 != 0 {
+        return Err("Invalid system-assigned window station name".into());
+    }
+    let mut text = vec![0u16; needed as usize / 2];
+    unsafe {
+        GetUserObjectInformationW(
+            HANDLE(station.0),
+            UOI_NAME,
+            Some(text.as_mut_ptr().cast()),
+            needed,
+            Some(&mut needed),
+        )
+    }
+    .map_err(|e| error("Read system-assigned window station name", e))?;
+    let end = text
+        .iter()
+        .position(|value| *value == 0)
+        .ok_or("Unterminated window station name")?;
+    String::from_utf16(&text[..end]).map_err(|_| "Invalid window station text".into())
+}
+
+#[cfg(test)]
+mod desktop_tests {
+    use super::*;
+
+    #[test]
+    fn system_assigned_station_name_is_used_without_accepting_a_path() {
+        assert_eq!(
+            owned_desktop_path("Service-0x0-1234$", "launch-1234").unwrap(),
+            r"Service-0x0-1234$\BettBoxAI-launch-1234"
+        );
+        for station in ["", r"WinSta0\Default", "bad\0name", &"x".repeat(257)] {
+            assert!(owned_desktop_path(station, "launch-1234").is_err());
+        }
+        for unique in [
+            "",
+            r"bad\Default",
+            "bad/name",
+            "bad name",
+            "bad\0name",
+            &"x".repeat(121),
+        ] {
+            assert!(owned_desktop_path("Service-0x0-1234$", unique).is_err());
+        }
+    }
+}
 impl OwnedDesktop {
     fn create(sid: PSID, unique: &str) -> Result<Self, String> {
         let token = process_token(unsafe { GetCurrentProcess() })?;
@@ -482,29 +549,34 @@ impl OwnedDesktop {
             lpSecurityDescriptor: descriptor.0,
             bInheritHandle: BOOL(0),
         };
-        let station_name = format!("BettBoxAI.Managed.{unique}");
-        let station_wide = wide(&station_name);
         let mut result = Self {
             station: HWINSTA::default(),
             desktop: HDESK::default(),
-            name: wide(&format!("{station_name}\\Default")),
+            name: Vec::new(),
         };
         let original =
             unsafe { GetProcessWindowStation() }.map_err(|e| error("Read launcher desktop", e))?;
         result.station = unsafe {
             CreateWindowStationW(
-                PCWSTR(station_wide.as_ptr()),
-                0,
+                // Windows reserves caller-specified window station names for
+                // administrators. NULL asks Windows to assign the logon name.
+                PCWSTR::null(),
+                1, // CWF_CREATE_ONLY rejects an existing station without changing it.
                 0x000f_037f,
                 Some(&attributes),
             )
         }
         .map_err(|e| error("Create application window station", e))?;
+        result.name = wide(&owned_desktop_path(
+            &window_station_name(result.station)?,
+            unique,
+        )?);
+        let desktop_name = wide(&format!("BettBoxAI-{unique}"));
         unsafe { SetProcessWindowStation(result.station) }
             .map_err(|e| error("Select application window station", e))?;
         let desktop = unsafe {
             CreateDesktopW(
-                PCWSTR(wide("Default").as_ptr()),
+                PCWSTR(desktop_name.as_ptr()),
                 PCWSTR::null(),
                 None,
                 DESKTOP_CONTROL_FLAGS(0),
@@ -512,9 +584,9 @@ impl OwnedDesktop {
                 Some(&attributes),
             )
         };
-        unsafe { SetProcessWindowStation(original) }
-            .map_err(|e| error("Restore launcher window station", e))?;
+        let restored = unsafe { SetProcessWindowStation(original) };
         result.desktop = desktop.map_err(|e| error("Create application desktop", e))?;
+        restored.map_err(|e| error("Restore launcher window station", e))?;
         Ok(result)
     }
 }
