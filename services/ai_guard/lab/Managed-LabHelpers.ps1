@@ -1,4 +1,62 @@
-# Validation and read-only checkpoint lookup for the fixed managed-service lab.
+# Validation and read-only connection/checkpoint lookup for the fixed managed-service lab.
+function Wait-BettBoxManagedLabSession {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][guid]$VMId,
+        [Parameter(Mandatory)][pscredential]$Credential,
+        [string]$PreviousBootTime,
+        [ValidateRange(1, 900)][int]$TimeoutSeconds = 720
+    )
+    if ($VMId -ne [guid]'0a66a0bb-375e-4e37-91b3-9161edd29c14') { throw 'Unexpected managed lab VM identity' }
+    $previous = [DateTimeOffset]::MinValue
+    if ($PreviousBootTime -and -not [DateTimeOffset]::TryParse($PreviousBootTime, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$previous)) {
+        throw 'Invalid previous managed lab boot time'
+    }
+    $started = [DateTime]::UtcNow
+    $deadline = $started.AddSeconds($TimeoutSeconds)
+    $attempts = 0
+    $lastTransportError = ''
+    do {
+        $candidate = $null
+        $proof = $null
+        $attempts++
+        try {
+            $candidate = New-PSSession -VMId $VMId -Credential $Credential -ErrorAction Stop
+            $proof = Invoke-Command -Session $candidate -ErrorAction Stop -ScriptBlock {
+                $ErrorActionPreference = 'Stop'
+                [pscustomobject]@{computer = $env:COMPUTERNAME; boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('o')}
+            }
+        } catch {
+            $lastTransportError = $_.Exception.Message
+            if ($candidate) { Remove-PSSession -Session $candidate -ErrorAction SilentlyContinue; $candidate = $null }
+        }
+        if ($candidate) {
+            if (@($proof).Count -ne 1 -or $proof.computer -cne 'AI-GUARD-PRO') {
+                Remove-PSSession -Session $candidate -ErrorAction SilentlyContinue
+                throw 'Unexpected managed lab guest identity'
+            }
+            $boot = [DateTimeOffset]::MinValue
+            if (-not $proof.boot -or -not [DateTimeOffset]::TryParse([string]$proof.boot, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$boot)) {
+                Remove-PSSession -Session $candidate -ErrorAction SilentlyContinue
+                throw 'Invalid managed lab guest boot time'
+            }
+            if (-not $PreviousBootTime -or $boot -gt $previous) {
+                $ready = [DateTime]::UtcNow
+                return [pscustomobject]@{
+                    Session = $candidate
+                    BootTime = [string]$proof.boot
+                    Diagnostics = [pscustomobject]@{started_utc = $started.ToString('o'); ready_utc = $ready.ToString('o'); elapsed_ms = [long]($ready - $started).TotalMilliseconds; attempts = $attempts; last_transport_error = $lastTransportError}
+                }
+            }
+            $lastTransportError = 'Guest boot has not advanced after restart'
+            Remove-PSSession -Session $candidate -ErrorAction SilentlyContinue
+        }
+        if ([DateTime]::UtcNow -ge $deadline) { break }
+        Start-Sleep -Milliseconds 1000
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "Managed lab guest session was not ready before the deadline. Last error $lastTransportError"
+}
+
 function Wait-BettBoxManagedLabCheckpoint {
     [CmdletBinding()]
     param(

@@ -91,11 +91,9 @@ function Invoke-BettBoxManagedServiceAcceptance {
             ($restoredAdapters[0].SwitchName -and $restoredAdapters[0].SwitchName -cne 'BettBox-AI-Isolated-Lab')) { throw 'Unexpected restored baseline adapter' }
         Connect-VMNetworkAdapter -VMNetworkAdapter $restoredAdapters[0] -SwitchName 'BettBox-AI-Isolated-Lab'
         if ((Get-VM -Id $proVm.Id).State -ne 'Running') { Start-VM -VM $proVm | Out-Null }
-        $until = [DateTime]::UtcNow.AddMinutes(3)
-        do {
-            try { $pro = New-PSSession -VMId $proVm.Id -Credential $ProCredential -ErrorAction Stop }
-            catch { if ([DateTime]::UtcNow -ge $until) { throw }; Start-Sleep -Seconds 3 }
-        } until ($null -ne $pro)
+        $connection = Wait-BettBoxManagedLabSession -VMId $proVm.Id -Credential $ProCredential
+        $pro = $connection.Session
+        $result.initial_connection = $connection.Diagnostics
         $rcv = New-PSSession -VMId $rcvVm.Id -Credential $RcvCredential
         Write-Host 'Preparing the restored baseline on its single private lab adapter without a gateway'
         $result.network_preparation = Invoke-Command -Session $pro -ScriptBlock {
@@ -478,14 +476,11 @@ function Invoke-BettBoxManagedServiceAcceptance {
         Remove-PSSession $pro
         $pro = $null
         Restart-VM -VM $proVm -Force
-        $until = [DateTime]::UtcNow.AddMinutes(4)
-        do {
-            try { $pro = New-PSSession -VMId $proVm.Id -Credential $ProCredential -ErrorAction Stop }
-            catch { if ([DateTime]::UtcNow -ge $until) { throw }; Start-Sleep -Seconds 3 }
-        } until ($null -ne $pro)
+        $connection = Wait-BettBoxManagedLabSession -VMId $proVm.Id -Credential $ProCredential -PreviousBootTime $bootBefore
+        $pro = $connection.Session
+        $result.reboot_connection = $connection.Diagnostics
         Initialize-ManagedLabSession
-        $bootAfter = Invoke-Command -Session $pro -ScriptBlock { (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('o') }
-        if ($bootBefore -ceq $bootAfter) { throw 'Protected guest boot time did not change' }
+        $bootAfter = $connection.BootTime
         $result.reboot = [ordered]@{before = $bootBefore; after = $bootAfter; status = (Wait-ManagedLabPhase active -Seconds 100)}
         Invoke-ManagedLabProbe reboot-direct-blocked $true $false $false
         Invoke-ManagedLabProbe reboot-protected $true $true $true
@@ -496,6 +491,7 @@ function Invoke-BettBoxManagedServiceAcceptance {
         $result.position = $_.InvocationInfo.PositionMessage
         Write-Warning $_.Exception.Message
     } finally {
+        if ($enrolled -and -not $pro) { $result.final_hold_error = 'No verified guest session was available for final hold verification' }
         if ($pro -and $proFilesPrepared) {
             try {
                 Invoke-Command -Session $pro -ScriptBlock {
