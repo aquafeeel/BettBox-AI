@@ -41,7 +41,9 @@ Assert-BettBoxUserProcess ($source.Contains('ReadToEndAsync') -and $source.Conta
 Assert-BettBoxUserProcess ($source -notmatch 'PasswordInClearText|GetNetworkCredential|Start-Transcript|Export-Clixml|ConvertFrom-SecureString') 'The helper must not materialize or persist the disposable password'
 Assert-BettBoxUserProcess ($source.Contains('BettBoxAILabUserDesktop') -and $source.Contains('$desktop.Dispose()')) 'A credentialed Session 0 process needs its own user-accessible desktop and finite cleanup'
 $desktopSource = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'ManagedUserDesktop.cs'))
-Assert-BettBoxUserProcess ($desktopSource.Contains('CreateWindowStation') -and $desktopSource.Contains('CreateDesktop') -and $desktopSource.Contains('SetThreadDesktop') -and $desktopSource.Contains('Process.Start(info)')) 'The ordinary process must inherit a separately owned desktop'
+Assert-BettBoxUserProcess ($desktopSource.Contains('CreateWindowStation') -and $desktopSource.Contains('CreateDesktop') -and $desktopSource.Contains('CreateProcessWithLogonW') -and $desktopSource.Contains('Desktop = stationName + "\\Default"')) 'The ordinary process must explicitly select its separately owned desktop'
+Assert-BettBoxUserProcess ($desktopSource.Contains('SecureStringToGlobalAllocUnicode') -and $desktopSource.Contains('ZeroFreeGlobalAllocUnicode')) 'The native credential API must zero its temporary password buffer'
+Assert-BettBoxUserProcess ($desktopSource -notmatch 'SetThreadDesktop|Process.Start\(info\)') 'The fixture must avoid implicit desktop inheritance and switching the remoting thread desktop'
 Assert-BettBoxUserProcess ($desktopSource -notmatch 'SetUserObjectSecurity|SetSecurityInfo|CreateAppContainerProfile|SECURITY_CAPABILITIES') 'The ordinary desktop fixture must neither modify existing desktop ACLs nor contain the product launcher'
 $outsideRejected = $false
 try {
