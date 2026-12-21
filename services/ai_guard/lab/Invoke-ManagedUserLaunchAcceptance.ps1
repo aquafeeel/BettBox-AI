@@ -102,13 +102,14 @@ function Invoke-BettBoxManagedUserLaunchAcceptance {
             $global:UserLaunchCredential = [pscredential]::new($name, $secret)
             $global:UserLaunchProfile = 'C:\Users\' + $name
             $p = Invoke-BettBoxLabUserProcess -Credential $global:UserLaunchCredential -ProfileDirectory $global:UserLaunchProfile -Operation managed-status
-            if ($p.ExitCode -ne 0) { throw ('Ordinary-user service authentication failed ' + $p.Stdout + ' ' + $p.Stderr) }
-            $s = $p.Stdout | ConvertFrom-Json
-            if (-not $s.daemon_online -or -not $s.state.blocked_verified) { throw 'The ordinary account did not authenticate the actual held service' }
             $profile = Get-CimInstance Win32_UserProfile | Where-Object SID -ceq $global:UserLaunchSid
             if (-not $profile -or $profile.LocalPath -cne $global:UserLaunchProfile) { throw 'Unexpected disposable profile path' }
-            [pscustomobject]@{name = $name; sid = $global:UserLaunchSid; profile = $profile.LocalPath; non_administrator_verified = $p.NonAdministratorAccount; ordinary_service_authenticated = $true; status = $s}
+            [pscustomobject]@{name = $name; sid = $global:UserLaunchSid; profile = $profile.LocalPath; non_administrator_verified = $p.NonAdministratorAccount; status_process = $p}
         }
+        if ($result.disposable_user.status_process.ExitCode -ne 0) { throw ('Ordinary-user service authentication failed with exit code ' + $result.disposable_user.status_process.ExitCode) }
+        $ordinaryStatus = $result.disposable_user.status_process.Stdout | ConvertFrom-Json
+        if (-not $ordinaryStatus.daemon_online -or -not $ordinaryStatus.state.blocked_verified) { throw 'The ordinary account did not authenticate the actual held service' }
+        $result.disposable_user | Add-Member -NotePropertyName ordinary_service_authenticated -NotePropertyValue $true
         $result.workspace = Invoke-Command -Session $pro -ArgumentList $run -ScriptBlock {
             param($run)
             $parent = $global:UserLaunchProfile + '\BettBoxAIUserLaunch'
