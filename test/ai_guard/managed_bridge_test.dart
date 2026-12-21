@@ -29,6 +29,143 @@ Map<String, Object?> activeManagedJson(DateTime now) => {
 
 void main() {
   test(
+    'an unconfirmed attempt can be explicitly retried as a new transaction',
+    () async {
+      var calls = 0;
+      late GuardedConfigRequest request;
+      final bridge = ManagedGuardBridge(
+        transport: (_) async {
+          if (calls++ == 0) throw const ManagedGuardException();
+          return {
+            'status': 'guarded_receipt',
+            'receipt': {
+              'request_id': request.id,
+              'digest': request.digest,
+              'service_boot_id': 'boot',
+              'generation': 2,
+              'phase': 'committed',
+            },
+          };
+        },
+      );
+      request = GuardedConfigRequest(
+        candidate: {},
+        expectedIp: '8.8.8.8',
+        programPaths: const [r'C:\Apps\Claude.exe'],
+      );
+      expect(await bridge.configure(request), GuardedConfigOutcome.unknown);
+      request = GuardedConfigRequest(
+        candidate: {},
+        expectedIp: '8.8.8.8',
+        programPaths: const [r'C:\Apps\Claude.exe'],
+      );
+      expect(await bridge.configure(request), GuardedConfigOutcome.committed);
+      expect(calls, 2);
+    },
+  );
+  GuardedConfigRequest configuration() => GuardedConfigRequest(
+    candidate: {'password': 'fixture-secret'},
+    expectedIp: '8.8.8.8',
+    programPaths: const [r'C:\Apps\Claude.exe'],
+  );
+
+  test(
+    'ordinary UI configures through one administrator-approved request',
+    () async {
+      final request = configuration();
+      final child = ManagedTestProcess(
+        jsonEncode({
+          'status': 'guarded_receipt',
+          'receipt': {
+            'request_id': request.id,
+            'digest': request.digest,
+            'service_boot_id': 'boot',
+            'generation': 7,
+            'phase': 'committed',
+          },
+        }),
+      );
+      var calls = 0;
+      final bridge = ManagedGuardBridge(
+        isWindows: true,
+        fileExists: (_) async => true,
+        startProcess: (file, args) async {
+          calls++;
+          expect(args, ['--managed-configure', '--timeout-ms', '3000']);
+          expect(args.join(' '), isNot(contains('fixture-secret')));
+          return child;
+        },
+      );
+      expect(await bridge.configure(request), GuardedConfigOutcome.committed);
+      expect(calls, 1);
+      final sent = jsonDecode(utf8.decode(child.input)) as Map<String, Object?>;
+      expect(
+        (sent['request']! as Map<String, Object?>)['digest'],
+        request.digest,
+      );
+    },
+  );
+
+  test(
+    'approval holds and unknown results require complete matching receipts',
+    () async {
+      final request = configuration();
+      for (final valid in [true, false]) {
+        final bridge = ManagedGuardBridge(
+          transport: (_) async => {
+            'status': 'guarded_hold',
+            'receipt': {
+              'request_id': valid ? request.id : 'other',
+              'service_boot_id': 'boot',
+              'cancelled': true,
+              'blocked': true,
+            },
+          },
+        );
+        expect(
+          await bridge.configure(request),
+          valid ? GuardedConfigOutcome.held : GuardedConfigOutcome.unknown,
+        );
+      }
+      for (final change in <String, Object?>{
+        'request_id': 'other',
+        'digest': 'other',
+        'service_boot_id': '',
+        'generation': 0,
+        'phase': 'applied',
+      }.entries) {
+        final bridge = ManagedGuardBridge(
+          transport: (_) async => {
+            'status': 'guarded_receipt',
+            'receipt': {
+              'request_id': request.id,
+              'digest': request.digest,
+              'service_boot_id': 'boot',
+              'generation': 7,
+              'phase': 'committed',
+              change.key: change.value,
+            },
+          },
+        );
+        expect(await bridge.configure(request), GuardedConfigOutcome.unknown);
+      }
+    },
+  );
+
+  test('administrator approval has its own deadline and prevents overlapping configure', () async {
+    final child = ManagedTestProcess('', hang: true);
+    final bridge = ManagedGuardBridge(
+      isWindows: true,
+      approvalTimeout: const Duration(milliseconds: 30),
+      fileExists: (_) async => true,
+      startProcess: (_, _) async => child,
+    );
+    final pending = bridge.configure(configuration());
+    expect(await bridge.configure(configuration()), GuardedConfigOutcome.busy);
+    expect(await pending, GuardedConfigOutcome.unknown);
+    expect(child.killed, isTrue);
+  });
+  test(
     'active state requires a fresh exact exit and complete service proof',
     () {
       final now = DateTime.utc(2026, 12, 21);
@@ -160,7 +297,8 @@ void main() {
         },
       );
       expect((await bridge.cancelAndKeepBlocked('request')).blocked, isTrue);
-      expect(jsonDecode(utf8.decode(child.input))['op'], 'guarded_cancel');
+      final sent = jsonDecode(utf8.decode(child.input)) as Map<String, Object?>;
+      expect(sent['op'], 'guarded_cancel');
       expect(child.killed, isTrue);
     },
   );
@@ -190,6 +328,10 @@ class ManagedTestProcess implements Process {
     final controller = StreamController<List<int>>();
     controller.stream.listen(input.addAll);
     stdin = IOSink(controller.sink);
+    addTearDown(() async {
+      await stdin.close();
+      await controller.close();
+    });
   }
   final String output;
   final bool hang;

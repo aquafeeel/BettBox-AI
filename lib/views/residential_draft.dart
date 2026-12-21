@@ -216,17 +216,19 @@ class _ResidentialDraftViewState extends State<ResidentialDraftView> {
           );
         }
       }
-      final result = await GuardedConfigCoordinator(_backend).apply(request);
+      if (mounted) setState(() => _message = '请完成 Windows 管理员确认，随后核验固定出口…');
+      final result = await _backend.configure(request);
       switch (result) {
         case GuardedConfigOutcome.committed:
           managedProtectionLock.retain();
-          _message = '配置已核验，固定出口已启用。故障时所选软件会被隔离，其他软件仍可正常联网。';
+          _message =
+              '配置已核验，固定代理线路已启用。所选程序的直连受限。子进程和系统 DNS 的完整隔离仍须使用经验证的隔离启动入口。';
         case GuardedConfigOutcome.held:
           managedProtectionLock.retain();
           _message = '配置未能通过核验，所选软件已保持断网。请检查前置节点和住宅代理后再试。';
         case GuardedConfigOutcome.unknown:
           managedProtectionLock.retain();
-          _message = '服务未能确认最终结果。请保持软件关闭，刷新服务状态；规则会继续阻断网络。';
+          _message = '管理员确认未完成，或服务未能确认最终结果。请保持软件关闭并刷新服务状态，确认阻断后再使用。';
         case GuardedConfigOutcome.busy:
           _message = '另一个配置任务正在运行，请稍后再试。';
       }
@@ -242,6 +244,11 @@ class _ResidentialDraftViewState extends State<ResidentialDraftView> {
   }
 
   Future<void> _saveFeishu() async {
+    if (_applying) return;
+    setState(() {
+      _applying = true;
+      _message = '请完成 Windows 管理员确认，正在保存通知设置…';
+    });
     try {
       await _backend.saveFeishu(
         enabled: _feishuEnabled,
@@ -253,18 +260,31 @@ class _ResidentialDraftViewState extends State<ResidentialDraftView> {
       await _refreshStatus();
       if (mounted) setState(() => _message = '飞书通知设置已安全保存。');
     } catch (_) {
-      if (mounted) setState(() => _message = '飞书设置未保存，请核对官方机器人 Webhook 地址。');
+      if (mounted) {
+        setState(() => _message = '飞书设置未保存。请完成管理员确认并核对官方机器人 Webhook 地址。');
+      }
+    } finally {
+      if (mounted) setState(() => _applying = false);
     }
   }
 
   Future<void> _testFeishu() async {
+    if (_applying) return;
+    setState(() {
+      _applying = true;
+      _message = '请完成 Windows 管理员确认，随后发送飞书测试消息…';
+    });
     try {
       await _backend.testFeishu();
       if (mounted) setState(() => _message = '测试消息已收到成功回执。');
     } catch (_) {
       if (mounted) {
-        setState(() => _message = '飞书未确认测试消息。请核对 Webhook、签名密钥及机器人安全设置。');
+        setState(
+          () => _message = '飞书未确认测试消息。请完成管理员确认并核对 Webhook、签名密钥及机器人安全设置。',
+        );
       }
+    } finally {
+      if (mounted) setState(() => _applying = false);
     }
   }
 
@@ -276,6 +296,7 @@ class _ResidentialDraftViewState extends State<ResidentialDraftView> {
   }) => Padding(
     padding: const EdgeInsets.only(bottom: 12),
     child: TextField(
+      enabled: !_applying,
       controller: controller,
       obscureText: secret,
       autocorrect: false,
@@ -371,7 +392,7 @@ class _ResidentialDraftViewState extends State<ResidentialDraftView> {
                   child: CircularProgressIndicator(strokeWidth: 2),
                 )
               : const Icon(Icons.shield),
-          label: Text(_applying ? '正在核验并应用…' : '核验线路并开启保护'),
+          label: Text(_applying ? '正在处理…' : '核验线路并开启保护'),
         ),
       ],
       if (_message != null) ...[
@@ -390,7 +411,9 @@ class _ResidentialDraftViewState extends State<ResidentialDraftView> {
             contentPadding: EdgeInsets.zero,
             title: const Text('发生隔离或恢复时发送通知'),
             value: _feishuEnabled,
-            onChanged: (value) => setState(() => _feishuEnabled = value),
+            onChanged: _applying
+                ? null
+                : (value) => setState(() => _feishuEnabled = value),
           ),
           _field('飞书自定义机器人 Webhook', _webhook),
           _field('签名密钥（机器人启用签名时填写）', _secret, secret: true),

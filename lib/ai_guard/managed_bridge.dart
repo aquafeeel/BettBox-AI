@@ -129,6 +129,7 @@ class ManagedGuardBridge implements GuardedConfigBackend {
     Future<bool> Function(String)? fileExists,
     this._transport,
     this.timeout = const Duration(seconds: 20),
+    this.approvalTimeout = const Duration(minutes: 2),
     this.maxOutputBytes = 256 * 1024,
   }) : _applicationExecutable =
            applicationExecutable ?? Platform.resolvedExecutable,
@@ -142,7 +143,48 @@ class ManagedGuardBridge implements GuardedConfigBackend {
   final Future<bool> Function(String) _fileExists;
   final ManagedGuardTransport? _transport;
   final Duration timeout;
+  final Duration approvalTimeout;
   final int maxOutputBytes;
+  bool _configuring = false;
+
+  /// The elevated helper owns the complete transaction after one UAC prompt.
+  /// Missing or mismatched proof leaves the display uncertain and never active.
+  Future<GuardedConfigOutcome> configure(GuardedConfigRequest request) async {
+    if (_configuring) return GuardedConfigOutcome.busy;
+    _configuring = true;
+    try {
+      final json = await _invoke(
+        {'op': 'guarded_begin', 'request': request.toJson()},
+        approval: true,
+        configure: true,
+      );
+      if (json['status'] == 'guarded_receipt') {
+        final receipt = _receipt(json);
+        if (receipt.requestId == request.id &&
+            receipt.digest == request.digest &&
+            receipt.serviceBootId.isNotEmpty &&
+            receipt.generation > 0 &&
+            receipt.phase == GuardedConfigPhase.committed) {
+          return GuardedConfigOutcome.committed;
+        }
+      } else if (json['status'] == 'guarded_hold') {
+        final r = json['receipt'];
+        if (r is Map<String, Object?> &&
+            r['request_id'] == request.id &&
+            r['service_boot_id'] is String &&
+            (r['service_boot_id']! as String).isNotEmpty &&
+            r['cancelled'] == true &&
+            r['blocked'] == true) {
+          return GuardedConfigOutcome.held;
+        }
+      }
+    } catch (_) {
+      // UAC cancellation and lost responses do not establish a verified hold.
+    } finally {
+      _configuring = false;
+    }
+    return GuardedConfigOutcome.unknown;
+  }
 
   Future<ManagedGuardSnapshot> readStatus() async {
     try {
@@ -221,13 +263,13 @@ class ManagedGuardBridge implements GuardedConfigBackend {
       'webhook': webhook,
       'secret': secret,
       'clear_secret': clearSecret,
-    });
+    }, approval: true);
     if (json['status'] != 'ack') throw const ManagedGuardException();
   }
 
   /// Call only after the user explicitly chooses to send a test message.
   Future<void> testFeishu() async {
-    final json = await _invoke(const {'op': 'test_feishu'});
+    final json = await _invoke(const {'op': 'test_feishu'}, approval: true);
     if (json['status'] != 'ack') throw const ManagedGuardException();
   }
 
@@ -265,11 +307,15 @@ class ManagedGuardBridge implements GuardedConfigBackend {
   Future<Map<String, Object?>> _invoke(
     Map<String, Object?> request, {
     bool readOnly = false,
+    bool approval = false,
+    bool configure = false,
   }) async {
     Process? process;
     StreamSubscription<List<int>>? outSub, errSub;
     var expired = false;
-    final budget = readOnly && timeout > const Duration(seconds: 5)
+    final budget = approval
+        ? approvalTimeout
+        : readOnly && timeout > const Duration(seconds: 5)
         ? const Duration(seconds: 5)
         : timeout;
     try {
@@ -287,7 +333,13 @@ class ManagedGuardBridge implements GuardedConfigBackend {
       final operation = () async {
         if (!await _fileExists(executable)) throw const ManagedGuardException();
         final child = await _startProcess(executable, [
-          readOnly ? '--managed-status' : '--managed-request',
+          readOnly
+              ? '--managed-status'
+              : configure
+              ? '--managed-configure'
+              : approval
+              ? '--managed-admin-request'
+              : '--managed-request',
           '--timeout-ms',
           '3000',
         ]);

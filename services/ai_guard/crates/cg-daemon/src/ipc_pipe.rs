@@ -197,9 +197,9 @@ mod win_impl {
         PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
     };
     use windows::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientSessionId,
-        GetNamedPipeServerProcessId, ImpersonateNamedPipeClient, WaitNamedPipeW,
-        PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
+        GetNamedPipeClientSessionId, GetNamedPipeServerProcessId, ImpersonateNamedPipeClient,
+        WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
     use windows::Win32::System::Threading::{
         CreateEventW, GetCurrentThread, GetExitCodeProcess, OpenProcess, OpenThreadToken,
@@ -971,6 +971,131 @@ mod win_impl {
     }
 
     impl PipeClient {
+        /// Creates a single, local, non-inheritable endpoint before requesting UAC.
+        pub(crate) fn create_approval_pipe(
+            name: &str,
+            sddl: &str,
+            timeout_ms: u32,
+        ) -> Result<Self, PipeError> {
+            let security = build_pipe_security_attributes(sddl)?;
+            let name = to_wide_null(name);
+            let handle = unsafe {
+                CreateNamedPipeW(
+                    PCWSTR(name.as_ptr()),
+                    PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                    1,
+                    65_536,
+                    65_536,
+                    5_000,
+                    Some(security.as_security_attributes()),
+                )
+            };
+            if handle.is_invalid() {
+                return Err(map_win32_err(
+                    &windows::core::Error::from_win32(),
+                    "Create approval pipe",
+                ));
+            }
+            Ok(Self {
+                handle: OwnedHandle(handle),
+                io_event: SharedEvent::new_manual_reset()?,
+                call_timeout_ms: timeout_ms.max(1),
+                managed_server: None,
+            })
+        }
+
+        /// Accepts only the exact process returned by ShellExecuteExW.
+        pub(crate) fn accept_approval_client(
+            &mut self,
+            expected_pid: u32,
+        ) -> Result<(), PipeError> {
+            if expected_pid == 0 {
+                return Err(PipeError::AccessDenied("Invalid approval process".into()));
+            }
+            unsafe {
+                let _ = ResetEvent(self.io_event.raw());
+            }
+            let mut overlapped = OVERLAPPED {
+                hEvent: self.io_event.raw(),
+                ..Default::default()
+            };
+            match unsafe { ConnectNamedPipe(self.handle.raw(), Some(&mut overlapped)) } {
+                Ok(()) => {}
+                Err(error) if win32_code(&error) == ERROR_PIPE_CONNECTED => {}
+                Err(error) if win32_code(&error) == ERROR_IO_PENDING => {
+                    let wait =
+                        unsafe { WaitForSingleObject(self.io_event.raw(), self.call_timeout_ms) };
+                    if wait != WAIT_OBJECT_0 {
+                        unsafe {
+                            let _ = CancelIoEx(self.handle.raw(), Some(&overlapped));
+                            let mut transferred = 0;
+                            let _ = GetOverlappedResult(
+                                self.handle.raw(),
+                                &overlapped,
+                                &mut transferred,
+                                TRUE,
+                            );
+                        }
+                        return Err(PipeError::BusyTimeout(
+                            "Administrator approval connection expired".into(),
+                        ));
+                    }
+                    let mut transferred = 0;
+                    unsafe {
+                        GetOverlappedResult(self.handle.raw(), &overlapped, &mut transferred, FALSE)
+                    }
+                    .map_err(|e| map_win32_err(&e, "Accept approval pipe"))?;
+                }
+                Err(error) => return Err(map_win32_err(&error, "Connect approval pipe")),
+            }
+            let mut actual = 0;
+            unsafe { GetNamedPipeClientProcessId(self.handle.raw(), &mut actual) }
+                .map_err(|e| map_win32_err(&e, "Verify approval client"))?;
+            if actual != expected_pid {
+                return Err(PipeError::AccessDenied(
+                    "Administrator approval process did not match".into(),
+                ));
+            }
+            Ok(())
+        }
+
+        pub(crate) fn verify_approval_server(&self, expected_pid: u32) -> Result<(), PipeError> {
+            let mut actual = 0;
+            unsafe { GetNamedPipeServerProcessId(self.handle.raw(), &mut actual) }
+                .map_err(|e| map_win32_err(&e, "Verify approval parent"))?;
+            if expected_pid == 0 || actual != expected_pid {
+                return Err(PipeError::AccessDenied(
+                    "Administrator approval parent did not match".into(),
+                ));
+            }
+            Ok(())
+        }
+
+        /// Receives exactly one bounded request from an already authenticated parent.
+        pub(crate) fn receive_approval_request(&self) -> Result<PipeRequest, PipeError> {
+            let deadline = Instant::now() + Duration::from_millis(u64::from(self.call_timeout_ms));
+            let mut header = [0; 4];
+            self.read_exact_overlapped(&mut header, deadline)?;
+            let length = u32::from_le_bytes(header) as usize;
+            validate_request_len(length)?;
+            let mut bytes = vec![0; length];
+            self.read_exact_overlapped(&mut bytes, deadline)?;
+            serde_json::from_slice(&bytes).map_err(|_| {
+                PipeError::Frame(FrameError::DecodeFailed("Invalid approval request".into()))
+            })
+        }
+
+        pub(crate) fn send_approval_response(
+            &self,
+            response: &PipeResponse,
+        ) -> Result<(), PipeError> {
+            let bytes = encode_frame(response)?;
+            validate_request_len(bytes.len().saturating_sub(4))?;
+            let deadline = Instant::now() + Duration::from_millis(u64::from(self.call_timeout_ms));
+            self.write_all_overlapped(&bytes, deadline)
+        }
+
         /// Connects to `pipe_name` with bounded `WaitNamedPipeW` retry on busy instances.
         pub fn connect(pipe_name: &str, timeout_ms: u32) -> Result<Self, PipeError> {
             let normalized = normalize_pipe_name(pipe_name);
@@ -1288,6 +1413,48 @@ mod win_impl {
             assert_eq!(server_pid, std::process::id());
             assert!(matches!(
                 authenticate_managed_server(client.handle.raw()),
+                Err(PipeError::AccessDenied(_))
+            ));
+        }
+
+        #[test]
+        fn approval_channel_authenticates_both_processes_and_transfers_one_frame() {
+            let name = format!(r"\\.\pipe\BettBoxAI-approval-test-{}", std::process::id());
+            let mut server = PipeClient::create_approval_pipe(&name, PIPE_SDDL, 1000).unwrap();
+            assert!(PipeClient::create_approval_pipe(&name, PIPE_SDDL, 1000).is_err());
+            let thread = std::thread::spawn(move || {
+                let client = PipeClient::connect(&name, 1000).unwrap();
+                assert!(client.verify_approval_server(0).is_err());
+                client.verify_approval_server(std::process::id()).unwrap();
+                assert_eq!(
+                    client.receive_approval_request().unwrap(),
+                    PipeRequest::GetManagedStatus
+                );
+                client
+                    .send_approval_response(&PipeResponse::Ack {
+                        receipt: None,
+                        snapshot: None,
+                    })
+                    .unwrap();
+            });
+            server.accept_approval_client(std::process::id()).unwrap();
+            assert!(matches!(
+                server.call(&PipeRequest::GetManagedStatus).unwrap(),
+                PipeResponse::Ack { .. }
+            ));
+            thread.join().unwrap();
+        }
+
+        #[test]
+        fn approval_channel_rejects_a_different_client_pid() {
+            let name = format!(
+                r"\\.\pipe\BettBoxAI-approval-wrong-pid-{}",
+                std::process::id()
+            );
+            let mut server = PipeClient::create_approval_pipe(&name, PIPE_SDDL, 1000).unwrap();
+            let _client = PipeClient::connect(&name, 1000).unwrap();
+            assert!(matches!(
+                server.accept_approval_client(std::process::id() + 1),
                 Err(PipeError::AccessDenied(_))
             ));
         }

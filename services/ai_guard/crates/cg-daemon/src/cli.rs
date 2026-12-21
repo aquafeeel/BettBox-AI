@@ -21,6 +21,9 @@ pub enum CliCommand {
     ManagedMarker,
     ManagedStatus,
     ManagedRequest,
+    ManagedConfigure,
+    ManagedAdminRequest,
+    ManagedAdminHelper { endpoint: String, parent_pid: u32 },
     ManagedLaunch,
     Check { recheck: bool },
     Restore,
@@ -74,10 +77,37 @@ pub fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     let mut pipe_name: Option<String> = None;
     let mut data_dir: Option<PathBuf> = None;
     let mut timeout_ms: u32 = 3000;
+    let mut command_count = 0;
+    let mut approval_mode = false;
+    let mut helper_mode = false;
+    let mut approval_endpoint: Option<String> = None;
+    let mut parent_pid: Option<u32> = None;
 
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
+        if matches!(
+            arg,
+            "--check"
+                | "check"
+                | "--restore"
+                | "restore"
+                | "--status"
+                | "status"
+                | "--managed-marker"
+                | "--managed-status"
+                | "--managed-request"
+                | "--managed-launch"
+                | "--managed-configure"
+                | "--managed-admin-request"
+                | "--managed-admin-helper"
+                | "--version"
+                | "-V"
+                | "--help"
+                | "-h"
+        ) {
+            command_count += 1;
+        }
         match arg {
             "--check" | "check" => command = Some(CliCommand::Check { recheck }),
             "--restore" | "restore" => command = Some(CliCommand::Restore),
@@ -85,6 +115,41 @@ pub fn parse_args(args: &[String]) -> Result<CliArgs, String> {
             "--managed-marker" => command = Some(CliCommand::ManagedMarker),
             "--managed-status" => command = Some(CliCommand::ManagedStatus),
             "--managed-request" => command = Some(CliCommand::ManagedRequest),
+            "--managed-configure" => {
+                approval_mode = true;
+                command = Some(CliCommand::ManagedConfigure);
+            }
+            "--managed-admin-request" => {
+                approval_mode = true;
+                command = Some(CliCommand::ManagedAdminRequest);
+            }
+            "--managed-admin-helper" => {
+                approval_mode = true;
+                helper_mode = true;
+            }
+            "--approval-pipe" => {
+                i += 1;
+                if approval_endpoint.is_some() {
+                    return Err("Duplicate administrator approval endpoint".into());
+                }
+                approval_endpoint = Some(
+                    args.get(i)
+                        .ok_or("Administrator approval endpoint is required")?
+                        .clone(),
+                );
+            }
+            "--parent-pid" => {
+                i += 1;
+                if parent_pid.is_some() {
+                    return Err("Duplicate administrator approval parent".into());
+                }
+                parent_pid = Some(
+                    args.get(i)
+                        .ok_or("Administrator approval parent is required")?
+                        .parse()
+                        .map_err(|_| "Invalid administrator approval parent")?,
+                );
+            }
             "--managed-launch" => command = Some(CliCommand::ManagedLaunch),
             "--version" | "-V" => command = Some(CliCommand::Version),
             "--help" | "-h" => command = Some(CliCommand::Help),
@@ -118,6 +183,29 @@ pub fn parse_args(args: &[String]) -> Result<CliArgs, String> {
         i += 1;
     }
 
+    if approval_mode && (command_count != 1 || pipe_name.is_some() || data_dir.is_some() || recheck)
+    {
+        return Err(
+            "Administrator-approved operations require the fixed protection service".into(),
+        );
+    }
+    if helper_mode {
+        let endpoint = approval_endpoint
+            .take()
+            .ok_or("Administrator approval endpoint is required")?;
+        let parent_pid = parent_pid
+            .take()
+            .filter(|pid| *pid > 0)
+            .ok_or("Administrator approval parent is required")?;
+        #[cfg(windows)]
+        crate::managed_admin_win::validate_endpoint(&endpoint)?;
+        command = Some(CliCommand::ManagedAdminHelper {
+            endpoint,
+            parent_pid,
+        });
+    } else if approval_endpoint.is_some() || parent_pid.is_some() {
+        return Err("Administrator helper parameters require the internal helper mode".into());
+    }
     let command = command.unwrap_or(CliCommand::Help);
     if command == CliCommand::ManagedLaunch
         && (pipe_name.is_some() || data_dir.is_some() || recheck)
@@ -169,6 +257,36 @@ pub fn run_cli_with_executor(
             {
                 Ok(_) => run_managed_request(&pipe_name, parsed.timeout_ms, &bytes),
                 Err(_) => managed_error("Guarded request input is unavailable"),
+            }
+        }
+        CliCommand::ManagedConfigure | CliCommand::ManagedAdminRequest => {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            if std::io::stdin()
+                .take((crate::ipc_pipe::MAX_REQUEST_FRAME_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)
+                .is_err()
+            {
+                return managed_error("Administrator-approved input is unavailable");
+            }
+            run_approval_request(&bytes, parsed.command == CliCommand::ManagedConfigure)
+        }
+        CliCommand::ManagedAdminHelper {
+            endpoint,
+            parent_pid,
+        } => {
+            #[cfg(windows)]
+            let success = crate::managed_admin_win::run_helper(&endpoint, parent_pid).is_ok();
+            #[cfg(not(windows))]
+            let success = {
+                let _ = (endpoint, parent_pid);
+                false
+            };
+            CliOutput {
+                exit_code: if success { 0 } else { 2 },
+                json: None,
+                text: None,
+                stderr: None,
             }
         }
         CliCommand::ManagedLaunch => {
@@ -518,6 +636,36 @@ fn run_managed_request(pipe_name: &str, timeout_ms: u32, bytes: &[u8]) -> CliOut
     }
 }
 
+pub fn parse_approval_input(bytes: &[u8], configure: bool) -> Result<PipeRequest, String> {
+    let request = parse_managed_input(bytes)?;
+    crate::managed_admin::validate_input(&request)?;
+    if configure != matches!(request, PipeRequest::GuardedBegin { .. }) {
+        return Err("Invalid administrator-approved operation".into());
+    }
+    Ok(request)
+}
+
+fn run_approval_request(bytes: &[u8], configure: bool) -> CliOutput {
+    let request = match parse_approval_input(bytes, configure) {
+        Ok(request) => request,
+        Err(_) => return managed_error("Invalid administrator-approved input"),
+    };
+    #[cfg(windows)]
+    let result = crate::managed_admin_win::request_approval(&request);
+    #[cfg(not(windows))]
+    let result: Result<PipeResponse, String> = {
+        let _ = request;
+        Err("Windows is required".into())
+    };
+    match result {
+        Ok(response) => CliOutput {
+            exit_code: if matches!(response, PipeResponse::Error { .. }) { 2 } else { 0 },
+            json: serde_json::to_value(response).ok(), text: None, stderr: None,
+        },
+        Err(_) => managed_error("Administrator approval was cancelled or the operation was not confirmed. Keep protected applications held"),
+    }
+}
+
 fn run_managed_launch(bytes: &[u8]) -> CliOutput {
     #[cfg(windows)]
     {
@@ -737,6 +885,71 @@ pub fn run_from_env(offline_executor: &dyn RecoveryExecutor) -> i32 {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+    #[test]
+    fn approval_modes_are_exclusive_and_cannot_redirect_authority() {
+        let args = |values: &[&str]| values.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        for mode in ["--managed-configure", "--managed-admin-request"] {
+            assert!(parse_args(&args(&[mode])).is_ok());
+            for extra in [
+                vec!["--pipe", "other"],
+                vec!["--data-dir", r"C:\Other"],
+                vec!["--recheck"],
+                vec!["--restore"],
+                vec!["--managed-launch"],
+            ] {
+                let mut values = vec![mode];
+                values.extend(extra);
+                assert!(parse_args(&args(&values)).is_err());
+                let mut reversed = values[1..].to_vec();
+                reversed.push(mode);
+                assert!(parse_args(&args(&reversed)).is_err());
+            }
+        }
+        let endpoint = format!(r"\\.\pipe\BettBoxAI-Approval-{}", "a".repeat(32));
+        assert!(parse_args(&args(&[
+            "--managed-admin-helper",
+            "--approval-pipe",
+            &endpoint,
+            "--parent-pid",
+            "1234"
+        ]))
+        .is_ok());
+        for values in [
+            vec!["--managed-admin-helper"],
+            vec!["--managed-status", "--approval-pipe", &endpoint],
+            vec![
+                "--managed-admin-helper",
+                "--approval-pipe",
+                &endpoint,
+                "--parent-pid",
+                "0",
+            ],
+            vec![
+                "--managed-admin-helper",
+                "--approval-pipe",
+                &endpoint,
+                "--parent-pid",
+                "1234",
+                "--restore",
+            ],
+        ] {
+            assert!(parse_args(&args(&values)).is_err());
+        }
+    }
+
+    #[test]
+    fn elevated_ui_input_cannot_be_a_legacy_or_partial_transaction() {
+        for bytes in [
+            br#"{"op":"get_managed_status"}"#.as_slice(),
+            br#"{"op":"disarm_and_restore_flow_b"}"#,
+            br#"{"op":"prepare_managed_launch","program_path":"C:\\Apps\\agent.exe"}"#,
+        ] {
+            assert!(parse_approval_input(bytes, false).is_err());
+            assert!(parse_approval_input(bytes, true).is_err());
+        }
+        assert!(parse_approval_input(br#"{"op":"test_feishu"}"#, false).is_ok());
+        assert!(parse_approval_input(br#"{"op":"test_feishu"}"#, true).is_err());
+    }
     #[test]
     fn managed_launch_mode_cannot_redirect_the_service_or_journal() {
         let args = |values: &[&str]| values.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();

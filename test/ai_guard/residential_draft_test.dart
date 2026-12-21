@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:bett_box/ai_guard/managed_bridge.dart';
@@ -6,11 +8,80 @@ import 'package:bett_box/views/residential_draft.dart';
 import 'fixed_route_test.dart' show baseConfig;
 
 void main() {
+  testWidgets('administrator notification approval disables repeated actions', (
+    tester,
+  ) async {
+    final pending = Completer<Map<String, Object?>>();
+    var saves = 0;
+    final bridge = ManagedGuardBridge(
+      isWindows: true,
+      transport: (request) async {
+        if (request['op'] == 'save_feishu_config') {
+          saves++;
+          return pending.future;
+        }
+        return {
+          'daemon_online': true,
+          'status': 'managed_status',
+          'state': {
+            'phase': 'unconfigured',
+            'notification': {'hasWebhook': true},
+          },
+        };
+      },
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: ResidentialDraftView(
+              loadBase: () async => baseConfig(),
+              bridge: bridge,
+              autoRefresh: false,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('故障通知（飞书）'));
+    await tester.tap(find.text('故障通知（飞书）'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('保存通知设置'));
+    await tester.tap(find.text('保存通知设置'));
+    await tester.pump();
+    for (final title in ['保存通知设置', '发送测试消息', '读取 BettBox 机场节点']) {
+      expect(
+        tester
+            .widget<OutlinedButton>(find.widgetWithText(OutlinedButton, title))
+            .onPressed,
+        isNull,
+      );
+    }
+    expect(
+      tester.widget<TextField>(find.byType(TextField).first).enabled,
+      isFalse,
+    );
+    expect(find.textContaining('管理员确认'), findsWidgets);
+    expect(saves, 1);
+    pending.complete({'status': 'ack'});
+    await tester.pumpAndSettle();
+    expect(find.text('飞书通知设置已安全保存。'), findsOneWidget);
+    expect(
+      tester
+          .widget<OutlinedButton>(find.widgetWithText(OutlinedButton, '保存通知设置'))
+          .onPressed,
+      isNotNull,
+    );
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('applies a fixed residential route through verified receipts', (
     tester,
   ) async {
     var phase = 'unconfigured';
     var receiptRequest = <String, Object?>{};
+    var configurationCalls = 0;
     final bridge = ManagedGuardBridge(
       isWindows: true,
       transport: (request) async {
@@ -36,7 +107,9 @@ void main() {
           };
         }
         if (op == 'guarded_begin') {
+          configurationCalls++;
           receiptRequest = (request['request']! as Map).cast<String, Object?>();
+          phase = 'active';
         }
         final receipt = {
           'request_id': receiptRequest['id'],
@@ -44,7 +117,7 @@ void main() {
           'service_boot_id': 'vm-service-boot',
           'generation': 1,
           'phase': switch (op) {
-            'guarded_begin' => 'blocked',
+            'guarded_begin' => 'committed',
             'guarded_apply' => 'applied',
             _ => 'committed',
           },
@@ -88,6 +161,7 @@ void main() {
     await tester.tap(find.text('核验线路并开启保护'));
     await tester.pumpAndSettle();
     expect(find.textContaining('配置已核验'), findsOneWidget);
+    expect(configurationCalls, 1);
     expect(
       (receiptRequest['program_paths']! as List).single,
       r'C:\Apps\Claude\Claude.exe',
