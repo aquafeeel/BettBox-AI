@@ -67,6 +67,37 @@ New-Item -ItemType Directory -Force build/windows/x64/runner/Profile/portable | 
 
 该组合使用精简开发核心和手工暂存的后台，不是统一安装包，也不应作为生产发行版分发。
 
+## 服务管理的住宅出口测试包
+
+`88165fb` 增加了服务拥有的固定住宅链、WFP 应用阻断和真实配置事务适配器。`build-windows.ps1 -LabAcceptance` 会生成带有 `development_only=true` 和 `lab_acceptance=true` 的后端。它的出口探测固定访问隔离接收器，不能用于生产或真实账号。
+
+从干净源码目录构建后端，准备四份规则数据。将输出目录内容复制到 `libclash/windows/claudeguard` 后，构建 Windows Release。确认 Release 目录内的 `claudeguard/build-info.json` 为 `source_dirty=false`。实验包要求静态链接的后端与清单 SHA256 完全一致。
+
+### 独立实验室安装包
+
+安装包构建需要明确提供 Inno Setup 的 `ISCC.exe` 路径。编译工具应从其官方发布取得并校验。本机本轮使用官方 Inno Setup 6.7.4 的便携编译器，没有将其加入项目或安装至 C 盘。
+
+```powershell
+& ./services/ai_guard/lab/Test-LabInstaller.ps1
+& ./services/ai_guard/package-lab-windows.ps1 `
+    -SourceDirectory ./build/windows/x64/runner/Release `
+    -Compiler 'D:\Tools\Inno Setup 6\ISCC.exe' `
+    -OutputDirectory 'D:\Temp\BettBox-AI-LabInstaller-NewRun'
+```
+
+输出目录必须是新目录，并且位于应用目录之外。脚本核对后端文件列表、构建标记、源码提交和逐文件 SHA256，拒绝重解析点、已有 portable 配置和额外后端文件，避免误打包个人配置。输出包括安装 EXE、SHA256、生成的 Inno 脚本、GPLv3 许可证和测试说明。
+
+该安装包具有以下限定。
+
+- 使用独立 AppId、开始菜单名称和 `Program Files\BettBox-AI Lab Acceptance` 目录。
+- 只允许计算机名为 `AI-GUARD-PRO`、唯一非回环 IPv4 为 `192.0.2.10/24` 且没有 IPv4/IPv6 默认路由的来宾安装。检查只用于减少误操作，不能抵御来宾管理员主动修改实验环境。
+- 已有保护服务、保护登记或目标目录时拒绝安装，保留原状态。命令行 `/DIR` 也不能改变安装位置。
+- 不自动启动应用、注册服务、终止进程、更改代理或清理网络规则。保护服务仍由界面中的明确操作安装。
+- 创建独立 portable 配置目录。因为目录位于 Program Files，实验界面需在来宾内以管理员身份运行。
+- 保护服务或登记存在时拒绝卸载。故障测试后的主要复原方式为恢复一次性实验来宾检查点。
+
+安装包未签名，界面仍沿用上游 Bettbox 名称。编译成功及脚本检查通过均不能代替来宾安装、界面向导和故障闭环实测。普通用户发行版的身份、升级、卸载和非管理员体验仍需单独完成。
+
 ## 验证边界
 
 测试覆盖只读进程调用、结构化输出校验及界面失败状态。原生构建成功不代表服务安装、实际出口锁定或故障断网已经通过验收。
