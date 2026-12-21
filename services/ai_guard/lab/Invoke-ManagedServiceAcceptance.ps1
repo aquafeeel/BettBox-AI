@@ -283,6 +283,45 @@ function Invoke-BettBoxManagedServiceAcceptance {
         Initialize-ManagedLabSession
         $result.initial_service = Wait-ManagedLabOnline
         $enrolled = $true
+        foreach ($protocol in 'TCP', 'UDP') {
+            $kind = $protocol.ToLowerInvariant()
+            $conflictBegin = Invoke-Command -Session $pro -ArgumentList $request -ScriptBlock { param($r); Invoke-ManagedLabCli @{op = 'guarded_begin'; request = $r} }
+            $conflictBlocked = Assert-BettBoxManagedLabReceipt -Response $conflictBegin -Request $request -Phase blocked
+            try {
+                $result["listener_${kind}_bound"] = Invoke-Command -Session $pro -ArgumentList $protocol -ScriptBlock {
+                    param($protocol)
+                    $type = if ($protocol -ceq 'TCP') { [Net.Sockets.SocketType]::Stream } else { [Net.Sockets.SocketType]::Dgram }
+                    $transport = if ($protocol -ceq 'TCP') { [Net.Sockets.ProtocolType]::Tcp } else { [Net.Sockets.ProtocolType]::Udp }
+                    $global:ManagedLabConflictSocket = [Net.Sockets.Socket]::new([Net.Sockets.AddressFamily]::InterNetwork, $type, $transport)
+                    $global:ManagedLabConflictSocket.ExclusiveAddressUse = $true
+                    $global:ManagedLabConflictSocket.Bind([Net.IPEndPoint]::new([Net.IPAddress]::Loopback, 17890))
+                    if ($protocol -ceq 'TCP') { $global:ManagedLabConflictSocket.Listen(1) }
+                    [pscustomobject]@{protocol = $protocol; endpoint = [string]$global:ManagedLabConflictSocket.LocalEndPoint}
+                }
+                $failure = Invoke-Command -Session $pro -ArgumentList $conflictBlocked -ScriptBlock {
+                    param($receipt)
+                    $body = @{op = 'guarded_apply'; receipt = $receipt} | ConvertTo-Json -Compress -Depth 12
+                    $call = Invoke-BettBoxLabProcess -FilePath $global:ManagedLabCli -ArgumentList '--managed-request' -InputText $body -TimeoutMilliseconds 25000
+                    [pscustomobject]@{exit_code = $call.ExitCode; response = ($call.Stdout | ConvertFrom-Json)}
+                }
+                if ($failure.exit_code -eq 0 -or $failure.response.status -cne 'error') { throw 'A managed listener failure was incorrectly accepted' }
+                $result["listener_${kind}_apply"] = $failure
+                $result["listener_${kind}_hold"] = Wait-ManagedLabPhase held -Seconds 15
+                Invoke-Command -Session $pro -ArgumentList $protocol -ScriptBlock {
+                    param($protocol)
+                    if (Get-CimInstance Win32_Process -Filter "Name='BettBoxAIGuardedCore.exe'") { throw 'A failed managed core remained running' }
+                    if ($protocol -ceq 'UDP' -and (Get-NetTCPConnection -LocalPort 17890 -State Listen -ErrorAction SilentlyContinue)) { throw 'A failed mixed listener left its TCP socket open' }
+                }
+                Invoke-ManagedLabProbe "listener-conflict-$protocol-direct".ToLowerInvariant() $true $false $false
+                Invoke-ManagedLabProbe "listener-conflict-$protocol-proxy".ToLowerInvariant() $true $true $false
+                Invoke-ManagedLabProbe "listener-conflict-$protocol-ordinary".ToLowerInvariant() $false $false $true
+            } finally {
+                Invoke-Command -Session $pro -ScriptBlock {
+                    if ($global:ManagedLabConflictSocket) { $global:ManagedLabConflictSocket.Dispose(); $global:ManagedLabConflictSocket = $null }
+                }
+            }
+            $request = New-BettBoxManagedLabRequest -Candidate $candidate -Programs @('C:\BettBox-AI-Acceptance\Tools\ManagedProtectedProbe.exe')
+        }
         $begin = Invoke-Command -Session $pro -ArgumentList $request -ScriptBlock { param($r); Invoke-ManagedLabCli @{op = 'guarded_begin'; request = $r} }
         $blocked = Assert-BettBoxManagedLabReceipt -Response $begin -Request $request -Phase blocked
         $result.begin = $begin
