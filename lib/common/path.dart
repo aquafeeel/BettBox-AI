@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:bett_box/ai_guard/lab_storage.dart';
 import 'package:bett_box/common/common.dart';
 
 import 'package:path/path.dart';
@@ -20,7 +21,11 @@ class AppPath {
     appDirPath = join(dirname(Platform.resolvedExecutable));
     final portableDir = Directory(join(appDirPath, 'portable'));
     isPortable = system.isWindows && portableDir.existsSync();
-    if (isPortable) {
+    final labUserData = usesLabUserData(
+      Directory(appDirPath),
+      isWindows: system.isWindows,
+    );
+    if (isPortable && !labUserData) {
       _resolvedDataDirPath = portableDir.path;
       dataDir.complete(portableDir);
       var portableTempDir = Directory(join(portableDir.path, 'temp'));
@@ -32,7 +37,11 @@ class AppPath {
       tempDir.complete(portableTempDir);
     } else {
       getApplicationSupportDirectory().then((value) {
-        if (system.isWindows && AppIdentity.isDev) {
+        if (labUserData) {
+          final dir = labUserDataDirectory(value);
+          _resolvedDataDirPath = dir.path;
+          dataDir.complete(dir);
+        } else if (system.isWindows && AppIdentity.isDev) {
           final dir = Directory(
             join(value.parent.path, AppIdentity.dataDirName),
           );

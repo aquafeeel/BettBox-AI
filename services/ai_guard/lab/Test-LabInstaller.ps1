@@ -18,6 +18,7 @@ Assert-BettBoxLabInstaller ($rendered.BaseName -eq 'BettBox-AI-LabAcceptance-1.2
 Assert-BettBoxLabInstaller ($rendered.Script.Contains('AppId={{18D75ADD-2092-4BC6-8A8C-12B28FBB0D1B}')) 'Lab AppId must stay distinct from Bettbox'
 Assert-BettBoxLabInstaller ($rendered.Script.Contains('DefaultDirName={autopf64}\BettBox-AI Lab Acceptance')) 'Lab directory must be distinct and under Program Files'
 Assert-BettBoxLabInstaller ($rendered.Script.Contains('DisableDirPage=yes') -and $rendered.Script.Contains('UsePreviousAppDir=no')) 'Installation directory must remain fixed'
+Assert-BettBoxLabInstaller ($rendered.Script.Contains('Run as an ordinary user.') -and -not $rendered.Script.Contains('Run as administrator.')) 'The lab shortcut must direct ordinary-user UI testing'
 Assert-BettBoxLabInstaller ($rendered.Script.Contains("CompareText(ExpandConstant('{app}'), ExpandConstant('{autopf64}\BettBox-AI Lab Acceptance'))")) 'Command-line directory overrides must be rejected'
 Assert-BettBoxLabInstaller ($rendered.Script -notmatch '@@[A-Z]+@@') 'Template placeholders remain'
 Assert-BettBoxLabInstaller ($rendered.Script.Contains('if HasExistingGuard then begin') -and $rendered.Script.Contains('IsOfflineLab and not HasExistingGuard')) 'Install and uninstall must preserve existing protection'

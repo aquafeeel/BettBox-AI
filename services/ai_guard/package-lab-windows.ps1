@@ -105,7 +105,7 @@ Source: "@@OUTPUT@@\README-LabAcceptance.txt"; DestDir: "{app}"; Flags: ignoreve
 Name: "{app}\portable"
 
 [Icons]
-Name: "{autoprograms}\BettBox-AI Lab Acceptance"; Filename: "{app}\Bettbox.exe"; Comment: "Disposable offline VM only. Run as administrator."
+Name: "{autoprograms}\BettBox-AI Lab Acceptance"; Filename: "{app}\Bettbox.exe"; Comment: "Disposable offline VM only. Run as an ordinary user."
 
 [Code]
 function HasExistingGuard: Boolean;
@@ -199,7 +199,9 @@ BettBox-AI Lab Acceptance $version
 已有保护服务、保护登记或安装目录时，安装程序会退出并保留原状态。
 
 安装位置固定为 Program Files 下的 BettBox-AI Lab Acceptance。
-此包创建独立 portable 配置目录。请在虚拟机里以管理员身份运行界面。
+请在虚拟机里使用普通用户运行界面，需要授权的具体操作会请求管理员确认。
+界面配置保存在用户应用支持目录旁的 BettBox-AI Lab Acceptance 子目录。
+安装目录中的 portable 仅选择实验运行方式，不需要授予普通用户写入安装目录的权限。
 安装不会自动启动界面、安装服务、修改系统代理或清理防火墙规则。
 保护服务由界面的明确操作安装。现有保护登记或服务存在时，卸载会被拒绝。
 故障测试后应按实验记录恢复一次性虚拟机检查点，不要手工解除生产保护。
