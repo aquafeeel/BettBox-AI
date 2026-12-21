@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:bett_box/ai_guard/ai_guard.dart';
@@ -5,6 +7,98 @@ import 'package:bett_box/ai_guard/managed_bridge.dart';
 import 'package:bett_box/views/ai_guard.dart';
 
 void main() {
+  testWidgets('summary polling waits for an in-flight status request', (
+    tester,
+  ) async {
+    final pending = Completer<ManagedGuardSnapshot>();
+    var calls = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: AiGuardView(
+            loadManagedStatus: () {
+              calls++;
+              return calls == 1
+                  ? pending.future
+                  : Future.value(const ManagedGuardSnapshot());
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pump(const Duration(seconds: 8));
+    expect(calls, 1);
+    expect(find.text('正在读取服务状态…'), findsOneWidget);
+    pending.complete(const ManagedGuardSnapshot());
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpAndSettle();
+    expect(calls, 2);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('summary refreshes an active route to a verified hold', (
+    tester,
+  ) async {
+    var held = false;
+    var calls = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: AiGuardView(
+            loadManagedStatus: () async {
+              calls++;
+              return ManagedGuardSnapshot(
+                online: true,
+                enrolled: true,
+                phase: held ? 'held' : 'active',
+                blockedVerified: held,
+                coreVerified: !held,
+                fresh: true,
+                serviceBootId: 'lab-boot',
+                generation: 1,
+                expectedIp: '192.0.2.1',
+                observedIp: '192.0.2.1',
+                programPaths: const [r'C:\Apps\Probe.exe'],
+              );
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('已登记程序的固定出口已核验'), findsOneWidget);
+    held = true;
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpAndSettle();
+    expect(calls, 2);
+    expect(find.textContaining('已登记程序的固定出口已核验'), findsNothing);
+    expect(find.textContaining('已阻断已登记程序的直接连接'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(seconds: 8));
+    expect(calls, 2);
+  });
+
+  testWidgets(
+    'summary does not infer missing installation from a read failure',
+    (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: AiGuardView(
+              loadManagedStatus: () async => throw StateError('fixture-secret'),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('暂时无法读取保护服务状态'), findsOneWidget);
+      expect(find.textContaining('服务尚未安装'), findsNothing);
+      expect(find.textContaining('fixture-secret'), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
   testWidgets('unverified held phase cannot claim verified blocking', (
     tester,
   ) async {
@@ -80,7 +174,7 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(find.text('读取保护状态失败，请检查服务后重试'), findsOneWidget);
-    expect(find.text('配套服务尚未安装。开启保护时会请求管理员确认。'), findsOneWidget);
+    expect(find.textContaining('暂时无法读取保护服务状态'), findsOneWidget);
     expect(find.textContaining('secret'), findsNothing);
     await tester.tap(find.text('刷新状态'));
     await tester.pumpAndSettle();

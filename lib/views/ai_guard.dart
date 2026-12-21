@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:bett_box/ai_guard/ai_guard.dart';
 import 'package:bett_box/ai_guard/managed_bridge.dart';
@@ -13,12 +15,14 @@ class AiGuardView extends StatefulWidget {
     this.loadStatus,
     this.loadManagedStatus,
     this.loadBase,
+    this.autoRefresh = true,
   });
 
   /// Kept for older snapshot-view tests and compatibility callers.
   final Future<AiGuardSnapshot> Function()? loadStatus;
   final Future<ManagedGuardSnapshot> Function()? loadManagedStatus;
   final Future<Map<String, Object?>> Function()? loadBase;
+  final bool autoRefresh;
 
   @override
   State<AiGuardView> createState() => _AiGuardViewState();
@@ -27,20 +31,44 @@ class AiGuardView extends StatefulWidget {
 class _AiGuardViewState extends State<AiGuardView> {
   late Future<ManagedGuardSnapshot> _managedStatus;
   late Future<AiGuardSnapshot>? _legacyStatus;
+  Timer? _statusTimer;
+  bool _managedLoading = false;
 
   @override
   void initState() {
     super.initState();
     _managedStatus = _loadManagedStatus();
     _legacyStatus = widget.loadStatus == null ? null : _loadLegacyStatus();
+    if (widget.autoRefresh) {
+      _statusTimer = Timer.periodic(const Duration(seconds: 4), (_) {
+        _refreshManagedStatus();
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _statusTimer?.cancel();
+    super.dispose();
+  }
+
+  void _refreshManagedStatus() {
+    if (!mounted || _managedLoading) return;
+    final next = _loadManagedStatus();
+    setState(() {
+      _managedStatus = next;
+    });
   }
 
   Future<ManagedGuardSnapshot> _loadManagedStatus() async {
+    _managedLoading = true;
     try {
       return await (widget.loadManagedStatus ??
           ManagedGuardBridge().readStatus)();
     } catch (_) {
       return const ManagedGuardSnapshot();
+    } finally {
+      _managedLoading = false;
     }
   }
 
@@ -70,7 +98,7 @@ class _AiGuardViewState extends State<AiGuardView> {
   String _managedMessage(ManagedGuardSnapshot? value) {
     if (value == null || !value.online) {
       if (value?.enrolled == true) return '服务离线，当前阻断状态无法核验。请恢复服务后再启动已登记程序。';
-      return '配套服务尚未安装。开启保护时会请求管理员确认。';
+      return '暂时无法读取保护服务状态。请刷新重试，开启保护时会检查安装并请求管理员确认。';
     }
     if (value.active) {
       return '已登记程序的固定出口已核验，出口 ${value.expectedIp}，共 ${value.programPaths.length} 个程序路径。';
@@ -120,11 +148,7 @@ class _AiGuardViewState extends State<AiGuardView> {
                 OutlinedButton.icon(
                   onPressed: snapshot.connectionState == ConnectionState.waiting
                       ? null
-                      : () {
-                          setState(() {
-                            _managedStatus = _loadManagedStatus();
-                          });
-                        },
+                      : _refreshManagedStatus,
                   icon: const Icon(Icons.refresh),
                   label: const Text('刷新保护状态'),
                 ),
