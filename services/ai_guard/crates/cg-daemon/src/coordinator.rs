@@ -223,6 +223,11 @@ impl CoordinatorHandle {
                 snapshot: Box::new(self.snapshot.read()),
             };
         }
+        if matches!(req, PipeRequest::GetManagedStatus) {
+            if let Some(state) = self.snapshot.read().managed {
+                return PipeResponse::ManagedStatus { state };
+            }
+        }
         if self.stopped.load(Ordering::Acquire) {
             return PipeResponse::Error {
                 code: ErrorCode::Busy,
@@ -328,7 +333,9 @@ where
 /// Initialization errors cannot leave a partially initialized actor running.
 pub fn try_start_coordinator_with<T, F, E>(factory: F) -> Result<(CoordinatorHandle, T), E>
 where
-    F: FnOnce(SyncSender<CoordinatorEvent>) -> Result<(GuardSnapshot, Box<dyn CoordinatorActor>, T), E>,
+    F: FnOnce(
+        SyncSender<CoordinatorEvent>,
+    ) -> Result<(GuardSnapshot, Box<dyn CoordinatorActor>, T), E>,
 {
     let (tx, rx) = mpsc::sync_channel::<CoordinatorEvent>(QUEUE_CAPACITY);
     let (initial_snapshot, mut actor, extra) = factory(tx.clone())?;

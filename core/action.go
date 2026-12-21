@@ -87,6 +87,14 @@ func init() {
 }
 
 func dispatchAction(action *Action, result ActionResult) {
+	if managedMode {
+		if !managedMethodAllowed(action.Method) {
+			result.error("Managed core mutation is restricted to its owner")
+			return
+		}
+		stateActions <- func() { handleAction(action, result) }
+		return
+	}
 	if action.Method == setStateMethod {
 		stateActions <- func() { handleAction(action, result) }
 		return
@@ -101,6 +109,18 @@ func handleAction(action *Action, result ActionResult) {
 		}
 	}()
 	switch action.Method {
+	case "managedApply", "managedState", "managedProbe", "managedCommit":
+		if !managedMode {
+			result.error("Managed operation requires the service-owned core")
+			return
+		}
+		value, err := handleManagedAction(action)
+		if err != nil {
+			result.error("Managed operation failed")
+			return
+		}
+		result.success(value)
+		return
 	case initClashMethod:
 		paramsString := action.Data.(string)
 		result.success(handleInitClash(paramsString))

@@ -15,6 +15,11 @@ try {
     $result = Invoke-BettBoxLabProcess -FilePath $shellPath -ArgumentList '-NoProfile', '-NonInteractive', '-Command', $command -OutputFile $stdoutPath -ErrorFile $stderrPath
     if ($result.ExitCode -ne 9) { throw 'Nonzero exit code was lost' }
     $checks++
+    $stdinText = ([char]20013).ToString() + '-fixture'
+    $echoCommand = '[Console]::InputEncoding=[Text.Encoding]::UTF8;[Console]::OutputEncoding=[Text.Encoding]::UTF8;[Console]::Write([Console]::In.ReadToEnd())'
+    $echo = Invoke-BettBoxLabProcess -FilePath $shellPath -ArgumentList '-NoProfile', '-NonInteractive', '-Command', $echoCommand -InputText $stdinText
+    if ($echo.ExitCode -ne 0 -or $echo.Stdout -ne $stdinText) { throw 'Private stdin fixture was not preserved' }
+    $checks++
     $expected = ([char]20013).ToString() + [char]25991
     if ($result.Stdout -ne $expected -or $result.Stderr -ne '456') { throw 'Captured output did not match' }
     $checks++

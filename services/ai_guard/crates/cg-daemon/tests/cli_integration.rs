@@ -39,7 +39,10 @@ impl Drop for ChildGuard {
 #[ignore = "Runs live firewall recovery. Use a disposable Windows VM with explicit --ignored."]
 fn real_daemon_console_and_cli_binaries_roundtrip() {
     let cli_bin = test_binary("claudeguard-cli.exe", env!("CARGO_BIN_EXE_claudeguard-cli"));
-    let daemon_bin = test_binary("claudeguard-daemon.exe", env!("CARGO_BIN_EXE_claudeguard-daemon"));
+    let daemon_bin = test_binary(
+        "claudeguard-daemon.exe",
+        env!("CARGO_BIN_EXE_claudeguard-daemon"),
+    );
 
     let dir = tempfile::tempdir().unwrap();
     let pipe = unique_pipe();
@@ -65,7 +68,15 @@ fn real_daemon_console_and_cli_binaries_roundtrip() {
     assert!(store.path().exists());
 
     let restore = Command::new(&cli_bin)
-        .args(["--restore", "--pipe", &pipe, "--data-dir", &dir.path().to_string_lossy(), "--timeout-ms", "100"])
+        .args([
+            "--restore",
+            "--pipe",
+            &pipe,
+            "--data-dir",
+            &dir.path().to_string_lossy(),
+            "--timeout-ms",
+            "100",
+        ])
         .output()
         .expect("explicit offline recovery in disposable VM");
     assert_eq!(restore.status.code(), Some(0));

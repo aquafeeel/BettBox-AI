@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:bett_box/ai_guard/managed_lock.dart';
 import 'package:bett_box/clash/interface.dart';
 import 'package:bett_box/common/common.dart';
 import 'package:bett_box/enum/enum.dart';
@@ -353,6 +354,14 @@ class ClashService extends ClashHandlerInterface {
 
   @override
   Future<Socket> sendMessage(String message) async {
+    if (managedProtectionLock.enabled) {
+      final Object? decoded;
+      try {decoded = jsonDecode(message);} catch (_) {throw const ManagedProtectionActive();}
+      final method = decoded is Map ? decoded['method'] : null;
+      if (method is! String || !managedProtectionLock.allowsCoreMethod(method)) {
+        throw const ManagedProtectionActive();
+      }
+    }
     if (_isDestroying ||
         _coreLost ||
         (globalState.isExiting && !_isShuttingDownCore)) {

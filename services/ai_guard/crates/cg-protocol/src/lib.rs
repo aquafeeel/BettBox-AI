@@ -1,6 +1,7 @@
 //! Shared contract types, config v4 migration, snapshots, and Named Pipe framing for ClaudeGuard v4.
 
 pub mod config;
+pub mod managed;
 pub mod model;
 pub mod pipe;
 pub mod snapshot;
@@ -9,6 +10,10 @@ pub mod state;
 pub use config::{
     CONFIG_VERSION, Config, KNOWN_GUI_AGENT_IDS, MigrationOutcome, NotifyPrefs,
     clean_guarded_agents,
+};
+pub use managed::{
+    GuardedConfigHoldReceipt, GuardedConfigPhase, GuardedConfigReceipt, GuardedConfigRequest,
+    ManagedGuardStatus,
 };
 pub use model::{
     AccessEvidence, AccessLevel, AgentKind, AgentRuntimeStatus, AnchorKind, AntigravityProxyState,

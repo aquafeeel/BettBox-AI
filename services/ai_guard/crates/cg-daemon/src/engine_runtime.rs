@@ -2184,7 +2184,11 @@ impl RealEngineActor {
                     .is_empty()
             });
             if has_any_installed_exes || self.engine.config.strict_static_protection_active() {
-                match self.driver.firewall().enumerate_rules("BettBoxAI-Guard Block") {
+                match self
+                    .driver
+                    .firewall()
+                    .enumerate_rules("BettBoxAI-Guard Block")
+                {
                     Ok(rules) => {
                         let active = rules.iter().filter(|r| r.enabled).count();
                         app_isolation_intact = active > 0;
@@ -2523,6 +2527,17 @@ impl RealEngineActor {
         }
 
         match req {
+            PipeRequest::GetManagedStatus
+            | PipeRequest::GuardedBegin { .. }
+            | PipeRequest::GuardedApply { .. }
+            | PipeRequest::GuardedCommit { .. }
+            | PipeRequest::GuardedCancel { .. } => {
+                let _ = reply.send(PipeResponse::Error {
+                    code: ErrorCode::Unsupported,
+                    message: "Managed configuration authority is unavailable".into(),
+                    receipt: None,
+                });
+            }
             PipeRequest::GetSnapshot => {
                 let snap = snapshot_store.read();
                 let _ = reply.send(PipeResponse::Snapshot {
@@ -5546,6 +5561,16 @@ impl BackgroundMonitorHandle {
 
                 while !t_flag.load(Ordering::Acquire) {
                     let snap = coordinator.snapshot();
+                    if snap.managed.as_ref().is_some_and(|state| state.enrolled) {
+                        let (lock, cvar) = &*t_sig;
+                        if let Ok(guard) = lock.lock() {
+                            if *guard {
+                                break;
+                            }
+                            let _ = cvar.wait_timeout(guard, Duration::from_millis(500));
+                        }
+                        continue;
+                    }
                     let interval = Duration::from_secs(snap.config.clamped_interval_secs());
 
                     if last_tick.elapsed() >= interval {
@@ -6426,7 +6451,8 @@ mod tests {
         let (handle, _) = start_coordinator_with(|event_tx| {
             let boot = RealEngineActor::bootstrap_with_syncer(
                 data_dir, driver, runner, recovery, event_tx, syncer,
-            ).unwrap();
+            )
+            .unwrap();
             (boot.initial_snapshot, Box::new(boot.actor), ())
         });
         handle
@@ -6467,7 +6493,8 @@ mod tests {
             recovery,
             tx,
             noop_shield_syncer(),
-        ).unwrap()
+        )
+        .unwrap()
         .actor;
         actor.engine.config = make_cfg("US");
         actor.engine.config.preset = PolicyPreset::StrictStaticIp;
@@ -6746,7 +6773,11 @@ mod tests {
         let tripped_snap = coord.snapshot();
         assert_eq!(tripped_snap.protection, ProtectionState::Quarantined);
         assert!(tripped_snap.tripped.is_some());
-        assert!(!driver.fw.enumerate_rules("BettBoxAI-Guard").unwrap().is_empty());
+        assert!(!driver
+            .fw
+            .enumerate_rules("BettBoxAI-Guard")
+            .unwrap()
+            .is_empty());
         assert!(JournalStore::new(dir.path()).path().exists());
 
         // CheckLaunchGate must refuse launch while quarantined/failing.
@@ -6775,7 +6806,11 @@ mod tests {
         let recovered = coord.snapshot();
         assert_eq!(recovered.protection, ProtectionState::Monitoring);
         assert!(recovered.tripped.is_none());
-        assert!(driver.fw.enumerate_rules("BettBoxAI-Guard").unwrap().is_empty());
+        assert!(driver
+            .fw
+            .enumerate_rules("BettBoxAI-Guard")
+            .unwrap()
+            .is_empty());
         assert!(!JournalStore::new(dir.path()).path().exists());
 
         match coord.dispatch(PipeRequest::CheckLaunchGate {
@@ -7841,7 +7876,8 @@ mod tests {
         let data_dir = dir.path().to_path_buf();
         let drv_clone = driver.clone();
         let (coord, ()) = start_coordinator_with(|event_tx| {
-            let boot = RealEngineActor::bootstrap(data_dir, drv_clone, runner, recovery, event_tx).unwrap();
+            let boot = RealEngineActor::bootstrap(data_dir, drv_clone, runner, recovery, event_tx)
+                .unwrap();
             (boot.initial_snapshot, Box::new(boot.actor), ())
         });
 
@@ -7932,7 +7968,8 @@ mod tests {
         let drv_clone = driver.clone();
         let syncer_clone = mock_syncer.clone();
         let (coord, ()) = start_coordinator_with(|event_tx| {
-            let boot = RealEngineActor::bootstrap(data_dir, drv_clone, runner, recovery, event_tx).unwrap();
+            let boot = RealEngineActor::bootstrap(data_dir, drv_clone, runner, recovery, event_tx)
+                .unwrap();
             let actor = boot.actor.with_leak_shield_syncer(syncer_clone);
             (boot.initial_snapshot, Box::new(actor), ())
         });
@@ -8061,7 +8098,8 @@ mod tests {
         let recovery2 = Arc::new(MockRecoveryExecutor::new(MockRecoveryState::default()));
         let d_path = disarmed_dir.path().to_path_buf();
         let (coord2, ()) = start_coordinator_with(|event_tx| {
-            let boot = RealEngineActor::bootstrap(d_path, driver, runner2, recovery2, event_tx).unwrap();
+            let boot =
+                RealEngineActor::bootstrap(d_path, driver, runner2, recovery2, event_tx).unwrap();
             let actor = boot.actor.with_leak_shield_syncer(disarmed_syncer);
             (boot.initial_snapshot, Box::new(actor), ())
         });
@@ -8544,7 +8582,8 @@ mod tests {
         let (coord, ()) = start_coordinator_with(|event_tx| {
             let boot = RealEngineActor::bootstrap_with_syncer(
                 data_dir, drv_c, run_c, rec_c, event_tx, sync_c,
-            ).unwrap();
+            )
+            .unwrap();
             (boot.initial_snapshot, Box::new(boot.actor), ())
         });
         assert_eq!(calls.load(Ordering::Acquire), 0, "Unconfigured skips sync");
@@ -8570,7 +8609,8 @@ mod tests {
         let (coord2, ()) = start_coordinator_with(|event_tx| {
             let boot = RealEngineActor::bootstrap_with_syncer(
                 data_dir2, driver, runner, recovery, event_tx, syncer,
-            ).unwrap();
+            )
+            .unwrap();
             (boot.initial_snapshot, Box::new(boot.actor), ())
         });
         assert_eq!(
@@ -8656,7 +8696,8 @@ mod tests {
         let (coord, ()) = start_coordinator_with(|event_tx| {
             let boot = RealEngineActor::bootstrap_with_syncer(
                 d_path, drv_c, runner, recovery, event_tx, syncer,
-            ).unwrap();
+            )
+            .unwrap();
             (boot.initial_snapshot, Box::new(boot.actor), ())
         });
 
@@ -8757,8 +8798,9 @@ mod tests {
     #[test]
     fn stale_telemetry_discarded_and_pause_unaffected_by_stale_last_error_and_wake_grace() {
         let dir = tempfile::tempdir().unwrap();
-        // Plant a corrupt WAL journal so bootstrap enters Armed + Degraded with non-empty `last_error` (`M-02`).
-        std::fs::write(JournalStore::new(dir.path()).path(), "{corrupt-wal").unwrap();
+        ConfigStore::new(dir.path())
+            .save_verified(&make_cfg("US"))
+            .unwrap();
         let driver = Arc::new(ControllableDriver::new());
         let runner = Arc::new(DelayedProbeRunner {
             gate_tx: None,
@@ -8767,7 +8809,25 @@ mod tests {
             ip_on_pass: "198.51.100.98".into(),
         });
         let recovery = Arc::new(MockRecoveryExecutor::new(MockRecoveryState::default()));
-        let coord = boot_actor(dir.path(), driver, runner, recovery);
+        let data_dir = dir.path().to_path_buf();
+        let (coord, ()) = start_coordinator_with(|event_tx| {
+            let boot = RealEngineActor::bootstrap_with_syncer(
+                data_dir,
+                driver,
+                runner,
+                recovery,
+                event_tx,
+                noop_shield_syncer(),
+            )
+            .unwrap();
+            let mut actor = boot.actor;
+            actor.engine.protection = ProtectionState::Degraded;
+            actor.engine.last_error = "stale bootstrap error".into();
+            let mut initial_snapshot = boot.initial_snapshot;
+            initial_snapshot.protection = ProtectionState::Degraded;
+            initial_snapshot.last_error = "stale bootstrap error".into();
+            (initial_snapshot, Box::new(actor), ())
+        });
 
         let boot_snap = coord.snapshot();
         assert_eq!(boot_snap.lifecycle, Lifecycle::Armed);

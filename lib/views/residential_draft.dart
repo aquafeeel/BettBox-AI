@@ -1,10 +1,36 @@
-import 'package:material_ui/material_ui.dart';
-import 'package:bett_box/ai_guard/fixed_route.dart';
+import 'dart:async';
+import 'dart:io';
 
-/// In-memory draft only. No persistence, proxy mutation or service commands.
+import 'package:file_picker/file_picker.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:path/path.dart' as path;
+import 'package:bett_box/ai_guard/config_transaction.dart';
+import 'package:bett_box/ai_guard/fixed_route.dart';
+import 'package:bett_box/ai_guard/managed_bridge.dart';
+import 'package:bett_box/ai_guard/managed_lock.dart';
+import 'package:bett_box/ai_guard/managed_service_installer.dart';
+
+typedef ProtectedExecutablePicker = Future<List<String>?> Function();
+
+/// Residential configuration form. Credentials remain in memory until the
+/// user explicitly applies the route, then the service encrypts its durable
+/// record. No process is launched by this widget.
 class ResidentialDraftView extends StatefulWidget {
-  const ResidentialDraftView({super.key, required this.loadBase});
+  const ResidentialDraftView({
+    super.key,
+    required this.loadBase,
+    this.bridge,
+    this.installer,
+    this.pickExecutables,
+    this.autoRefresh = true,
+  });
+
   final Future<Map<String, Object?>> Function() loadBase;
+  final ManagedGuardBridge? bridge;
+  final ManagedServiceInstaller? installer;
+  final ProtectedExecutablePicker? pickExecutables;
+  final bool autoRefresh;
+
   @override
   State<ResidentialDraftView> createState() => _ResidentialDraftViewState();
 }
@@ -14,25 +40,56 @@ class _ResidentialDraftViewState extends State<ResidentialDraftView> {
   final _port = TextEditingController(text: '1080');
   final _username = TextEditingController();
   final _password = TextEditingController();
-  final _processes = TextEditingController(text: 'Claude.exe\nChatGPT.exe');
+  final _expectedIp = TextEditingController();
+  final _webhook = TextEditingController();
+  final _secret = TextEditingController();
+  final _bridge = ManagedGuardBridge();
   Map<String, Object?>? _base;
   List<String> _nodes = [];
+  List<String> _programPaths = [];
   String? _front;
   String? _message;
+  ManagedGuardSnapshot _status = const ManagedGuardSnapshot();
   bool _loading = false;
+  bool _applying = false;
+  bool _feishuEnabled = false;
+  Timer? _statusTimer;
+
+  ManagedGuardBridge get _backend => widget.bridge ?? _bridge;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_refreshStatus());
+    if (widget.autoRefresh) {
+      _statusTimer = Timer.periodic(const Duration(seconds: 4), (_) {
+        unawaited(_refreshStatus());
+      });
+    }
+  }
 
   @override
   void dispose() {
+    _statusTimer?.cancel();
     for (final controller in [
       _server,
       _port,
       _username,
       _password,
-      _processes,
+      _expectedIp,
+      _webhook,
+      _secret,
     ]) {
       controller.dispose();
     }
     super.dispose();
+  }
+
+  Future<void> _refreshStatus() async {
+    final value = await _backend.readStatus();
+    if (!mounted) return;
+    if (value.enrolled) managedProtectionLock.retain();
+    setState(() => _status = value);
   }
 
   Future<void> _load() async {
@@ -66,45 +123,144 @@ class _ResidentialDraftViewState extends State<ResidentialDraftView> {
         _front = nodes.firstOrNull;
         _message = nodes.isEmpty
             ? '没有可用节点，请先在订阅页导入机场订阅。'
-            : '请选择具体机场节点，草稿检查会继续核对节点类型。';
+            : '已读取机场节点。下一步填写住宅出口地址、预期公网 IP 并选择软件。';
       });
     } catch (_) {
       if (mounted) {
-        setState(() {
-          _message = '读取节点失败，请确认已选择订阅后重试。';
-        });
+        setState(() => _message = '读取节点失败，请确认已选择订阅后重试。');
       }
     } finally {
-      if (mounted) {
-        setState(() {
-          _loading = false;
-        });
-      }
+      if (mounted) setState(() => _loading = false);
     }
   }
 
-  void _check() {
+  Future<List<String>?> _pickExecutables() async {
+    if (widget.pickExecutables != null) return widget.pickExecutables!();
+    final picked = await FilePicker.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: const ['exe'],
+      windowsOptions: const WindowsOptions(lockParentWindow: true),
+    );
+    return picked
+        .map((file) => file.path)
+        .whereType<String>()
+        .where((value) => value.isNotEmpty)
+        .toList();
+  }
+
+  Future<void> _chooseExecutables() async {
     try {
-      FixedResidentialRoute.build(
+      final selected = await _pickExecutables();
+      if (selected == null || !mounted) return;
+      final paths = <String>{..._programPaths};
+      for (final value in selected) {
+        final normalized = path.windows.normalize(value);
+        if (path.windows.isAbsolute(normalized) &&
+            normalized.toLowerCase().endsWith('.exe')) {
+          paths.add(normalized);
+        }
+      }
+      setState(() {
+        _programPaths = paths.toList();
+        _message = null;
+      });
+    } catch (_) {
+      if (mounted) setState(() => _message = '无法读取所选文件，请重新选择软件的 .exe 文件。');
+    }
+  }
+
+  void _removePath(String value) => setState(() {
+    // Existing service scopes are intentionally additive. Removing a path from
+    // the form cannot silently weaken an already-installed WFP policy.
+    _programPaths.remove(value);
+    _message = '已从本次选择中移除。此前已保护的软件仍会保留保护规则。';
+  });
+
+  Future<void> _apply() async {
+    if (_applying) return;
+    setState(() {
+      _applying = true;
+      _message = '正在安装并核验保护服务…';
+    });
+    try {
+      if (!Platform.isWindows) throw const FormatException();
+      final paths = List<String>.unmodifiable(_programPaths);
+      if (paths.isEmpty || _base == null || _front == null) {
+        throw const FormatException();
+      }
+      final candidate = FixedResidentialRoute.build(
         base: _base!,
         frontNode: _front!,
         server: _server.text.trim(),
         port: int.tryParse(_port.text) ?? 0,
         username: _username.text,
         password: _password.text,
-        processNames: _processes.text
-            .split(RegExp(r'[\r\n]+'))
-            .map((v) => v.trim())
-            .where((v) => v.isNotEmpty)
-            .toList(),
+        processNames: paths.map(path.windows.basename).toSet().toList(),
       );
-      setState(() {
-        _message = '草稿格式检查通过。尚未应用配置、核验出口或开启保护。';
-      });
+      final request = GuardedConfigRequest(
+        candidate: candidate,
+        expectedIp: _expectedIp.text.trim(),
+        programPaths: paths,
+      );
+      if (!_status.online) {
+        final installer =
+            widget.installer ?? ManagedServiceInstaller(bridge: _backend);
+        final ready = await installer.installAndWait();
+        if (!ready) {
+          throw const _ApplyMessage(
+            '服务没有上线。请确认 BettBox 安装在 Program Files，并完成管理员确认。受保护软件会继续保持断网。',
+          );
+        }
+      }
+      final result = await GuardedConfigCoordinator(_backend).apply(request);
+      switch (result) {
+        case GuardedConfigOutcome.committed:
+          managedProtectionLock.retain();
+          _message = '配置已核验，固定出口已启用。故障时所选软件会被隔离，其他软件仍可正常联网。';
+        case GuardedConfigOutcome.held:
+          managedProtectionLock.retain();
+          _message = '配置未能通过核验，所选软件已保持断网。请检查前置节点和住宅代理后再试。';
+        case GuardedConfigOutcome.unknown:
+          managedProtectionLock.retain();
+          _message = '服务未能确认最终结果。请保持软件关闭，刷新服务状态；规则会继续阻断网络。';
+        case GuardedConfigOutcome.busy:
+          _message = '另一个配置任务正在运行，请稍后再试。';
+      }
+      await _refreshStatus();
+    } on _ApplyMessage catch (error) {
+      _message = error.message;
     } catch (_) {
-      setState(() {
-        _message = '草稿检查未通过，请核对节点、地址、端口、账号和软件进程名。';
-      });
+      _message = '配置未应用。请检查出口 IP、代理地址、账号、密码和所选软件。未核验成功的规则会继续阻断软件联网。';
+    } finally {
+      _password.clear();
+      if (mounted) setState(() => _applying = false);
+    }
+  }
+
+  Future<void> _saveFeishu() async {
+    try {
+      await _backend.saveFeishu(
+        enabled: _feishuEnabled,
+        webhook: _webhook.text.trim().isEmpty ? null : _webhook.text.trim(),
+        secret: _secret.text.trim().isEmpty ? null : _secret.text,
+      );
+      _webhook.clear();
+      _secret.clear();
+      await _refreshStatus();
+      if (mounted) setState(() => _message = '飞书通知设置已安全保存。');
+    } catch (_) {
+      if (mounted) setState(() => _message = '飞书设置未保存，请核对官方机器人 Webhook 地址。');
+    }
+  }
+
+  Future<void> _testFeishu() async {
+    try {
+      await _backend.testFeishu();
+      if (mounted) setState(() => _message = '测试消息已收到成功回执。');
+    } catch (_) {
+      if (mounted) {
+        setState(() => _message = '飞书未确认测试消息。请核对 Webhook、签名密钥及机器人安全设置。');
+      }
     }
   }
 
@@ -112,20 +268,18 @@ class _ResidentialDraftViewState extends State<ResidentialDraftView> {
     String label,
     TextEditingController controller, {
     bool secret = false,
-    int lines = 1,
+    String? helper,
   }) => Padding(
     padding: const EdgeInsets.only(bottom: 12),
     child: TextField(
       controller: controller,
       obscureText: secret,
-      maxLines: lines,
       autocorrect: false,
       enableSuggestions: false,
-      onChanged: (_) => setState(() {
-        _message = null;
-      }),
+      onChanged: (_) => setState(() => _message = null),
       decoration: InputDecoration(
         labelText: label,
+        helperText: helper,
         border: const OutlineInputBorder(),
       ),
     ),
@@ -135,13 +289,15 @@ class _ResidentialDraftViewState extends State<ResidentialDraftView> {
   Widget build(BuildContext context) => Column(
     crossAxisAlignment: CrossAxisAlignment.start,
     children: [
-      Text('住宅代理设置草稿', style: Theme.of(context).textTheme.titleLarge),
-      const SizedBox(height: 12),
-      const Text('草稿仅用于检查填写格式，不持久保存。不会连接住宅代理，也不会改变当前代理规则或防火墙。'),
+      Text('住宅线路保护', style: Theme.of(context).textTheme.titleLarge),
+      const SizedBox(height: 8),
+      Text(_statusText(), style: Theme.of(context).textTheme.bodyMedium),
+      const SizedBox(height: 8),
+      const Text('只需选择一个机场节点、填写固定住宅代理并指定软件。服务会锁定住宅出口。故障时仅阻断所选软件，其他应用继续使用本机网络。'),
       const SizedBox(height: 12),
       OutlinedButton(
-        onPressed: _loading ? null : _load,
-        child: Text(_loading ? '正在读取节点…' : '读取当前订阅节点'),
+        onPressed: _loading || _applying ? null : _load,
+        child: Text(_loading ? '正在读取节点…' : '读取 BettBox 机场节点'),
       ),
       if (_nodes.isNotEmpty) ...[
         const SizedBox(height: 12),
@@ -157,27 +313,120 @@ class _ResidentialDraftViewState extends State<ResidentialDraftView> {
                 child: Text(node, overflow: TextOverflow.ellipsis),
               ),
           ],
-          onChanged: (value) => setState(() {
-            _front = value;
-            _message = null;
-          }),
+          onChanged: _applying
+              ? null
+              : (value) => setState(() => _front = value),
         ),
         const SizedBox(height: 16),
-        _field('住宅代理地址', _server),
+        _field('住宅代理服务器', _server, helper: '域名或 IP，例如供应商提供的住宅 SOCKS5 地址'),
         _field('住宅代理端口', _port),
-        _field('住宅代理账号', _username),
+        _field('住宅代理用户名', _username),
         _field('住宅代理密码', _password, secret: true),
-        _field('受保护软件进程名，每行一个 .exe', _processes, lines: 3),
-        FilledButton(
-          onPressed: _front == null ? null : _check,
-          child: const Text('检查草稿格式'),
+        _field('预期固定公网 IPv4', _expectedIp, helper: '填写住宅代理健康时应显示的公网 IPv4 地址'),
+        const SizedBox(height: 4),
+        Row(
+          children: [
+            FilledButton.tonalIcon(
+              onPressed: _applying ? null : _chooseExecutables,
+              icon: const Icon(Icons.add),
+              label: const Text('选择受保护软件'),
+            ),
+            const SizedBox(width: 12),
+            Text('已选 ${_programPaths.length} 个程序'),
+          ],
+        ),
+        for (final executable in _programPaths)
+          ListTile(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            leading: const Icon(Icons.shield_outlined),
+            title: Text(path.windows.basename(executable)),
+            subtitle: Text(
+              executable,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+            ),
+            trailing: IconButton(
+              tooltip: '从本次选择中移除',
+              onPressed: _applying ? null : () => _removePath(executable),
+              icon: const Icon(Icons.close),
+            ),
+          ),
+        const SizedBox(height: 8),
+        FilledButton.icon(
+          onPressed: _applying || _front == null ? null : _apply,
+          icon: _applying
+              ? const SizedBox.square(
+                  dimension: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : const Icon(Icons.shield),
+          label: Text(_applying ? '正在核验并应用…' : '核验线路并开启保护'),
         ),
       ],
-      if (_message != null)
-        Padding(
-          padding: const EdgeInsets.only(top: 12),
-          child: Text(_message!),
+      if (_message != null) ...[
+        const SizedBox(height: 12),
+        Semantics(liveRegion: true, child: Text(_message!)),
+      ],
+      const SizedBox(height: 24),
+      ExpansionTile(
+        tilePadding: EdgeInsets.zero,
+        title: const Text('故障通知（飞书）'),
+        subtitle: Text(
+          _status.notificationConfigured ? '已配置 Webhook' : '可选，默认关闭',
         ),
+        children: [
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('发生隔离或恢复时发送通知'),
+            value: _feishuEnabled,
+            onChanged: (value) => setState(() => _feishuEnabled = value),
+          ),
+          _field('飞书自定义机器人 Webhook', _webhook),
+          _field('签名密钥（机器人启用签名时填写）', _secret, secret: true),
+          Wrap(
+            spacing: 12,
+            runSpacing: 8,
+            children: [
+              OutlinedButton(
+                onPressed: _applying ? null : _saveFeishu,
+                child: const Text('保存通知设置'),
+              ),
+              OutlinedButton(
+                onPressed: _applying || !_status.notificationConfigured
+                    ? null
+                    : _testFeishu,
+                child: const Text('发送测试消息'),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          const Text('保存时凭据由 Windows 服务加密。测试消息只有点击“发送测试消息”后才会发出。'),
+        ],
+      ),
+      const SizedBox(height: 8),
+      const Text('保护范围只会增加。已登记的软件从本次选择中移除后，Windows 仍保留它的拦截规则，避免意外解除隔离。'),
     ],
   );
+
+  String _statusText() {
+    if (!_status.online) {
+      return _status.enrolled
+          ? '保护服务离线。已登记软件应保持断网，请先恢复保护服务。'
+          : '服务尚未安装。首次开启时会请求管理员确认。';
+    }
+    if (_status.phase == 'active' && _status.active) {
+      return '保护中 · 固定出口 ${_status.expectedIp} · ${_status.programPaths.length} 个程序';
+    }
+    if (_status.enrolled &&
+        (_status.blockedVerified || _status.phase == 'held')) {
+      return '已阻断 · 受保护软件保持断网，等待固定住宅出口恢复。';
+    }
+    return '服务在线 · 尚未完成住宅线路核验。';
+  }
+}
+
+final class _ApplyMessage implements Exception {
+  const _ApplyMessage(this.message);
+  final String message;
 }

@@ -17,6 +17,7 @@ enum DaemonMode {
     Service,
     Console,
     InstallService { start_now: bool },
+    InstallManagedService,
     UninstallService,
     ServiceStatus,
     Version,
@@ -33,6 +34,7 @@ MODES:
     (default)              Run as Windows Service BettBoxAIGuardService via SCM
     --console              Run in foreground console mode
     --install-service      Register BettBoxAIGuardService (LocalSystem, auto-start)
+    --install-managed-service  Safely install the residential protection service from Program Files
     --uninstall-service    Stop and remove BettBoxAIGuardService
     --service-status       Query SCM service state (JSON)
     --version              Print version
@@ -57,6 +59,7 @@ fn parse_args(args: &[String]) -> Result<(DaemonMode, DaemonConfig), String> {
         match args[i].as_str() {
             "--console" => mode = DaemonMode::Console,
             "--install-service" => mode = DaemonMode::InstallService { start_now },
+            "--install-managed-service" => mode = DaemonMode::InstallManagedService,
             "--uninstall-service" => mode = DaemonMode::UninstallService,
             "--service-status" => mode = DaemonMode::ServiceStatus,
             "--version" | "-V" => mode = DaemonMode::Version,
@@ -166,6 +169,19 @@ fn main() {
                 }
             }
         }
+        DaemonMode::InstallManagedService => match service_win::install_managed_service() {
+            Ok(status) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&status).unwrap_or_else(|_| "{}".to_string())
+                );
+                0
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                1
+            }
+        },
         DaemonMode::UninstallService => match service_win::uninstall_service() {
             Ok(removed) => {
                 println!(

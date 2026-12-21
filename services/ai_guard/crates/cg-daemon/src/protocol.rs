@@ -30,6 +30,14 @@ pub fn now_unix_secs() -> u64 {
 
 /// Evaluates whether a [`GuardSnapshot`] passes scriptable `--check` validation.
 pub fn snapshot_is_check_passed(snap: &GuardSnapshot) -> bool {
+    if let Some(state) = snap.managed.as_ref().filter(|s| s.enrolled) {
+        return state.phase == "active"
+            && state.core_verified
+            && !state.blocked_verified
+            && state.expected_ip.is_some()
+            && state.expected_ip == state.observed_ip
+            && state.checked_at.is_some();
+    }
     let access_ok = !snap.network_isolation_supported
         || !snap.config.enforce_access_path
         || snap.access.is_known();

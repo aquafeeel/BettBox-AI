@@ -55,10 +55,11 @@ class FixedResidentialRoute {
         processNames.isEmpty ||
         processNames.length > 128 ||
         processNames.any(
-          (name) => !RegExp(
-            r'^[a-zA-Z0-9_. -]+\.exe$',
-            caseSensitive: false,
-          ).hasMatch(name),
+          (name) =>
+              name.length > 260 ||
+              !name.toLowerCase().endsWith('.exe') ||
+              name.contains(RegExp(r'[\\/:]')) ||
+              RegExp(r'[\x00-\x1f\x7f]').hasMatch(name),
         )) {
       invalid();
     }
@@ -152,10 +153,24 @@ class FixedResidentialRoute {
     result['proxies'] = proxies;
     result['mode'] = 'rule';
     result['find-process-mode'] = 'always';
+    String processMatcher(String name) {
+      if (RegExp(
+        r'^[a-zA-Z0-9_. -]+\.exe$',
+        caseSensitive: false,
+      ).hasMatch(name)) {
+        return 'PROCESS-NAME,$name';
+      }
+      final pattern = RegExp.escape(name)
+          .replaceAll(r'\(', r'\x28')
+          .replaceAll(r'\)', r'\x29')
+          .replaceAll(',', r'\x2c');
+      return 'PROCESS-NAME-REGEX,^$pattern\$';
+    }
+
     result['rules'] = [
       for (final name in protectedNames) ...[
-        'AND,((PROCESS-NAME,$name),(NETWORK,UDP)),REJECT',
-        'PROCESS-NAME,$name,$proxyName',
+        'AND,((${processMatcher(name)}),(NETWORK,UDP)),REJECT',
+        '${processMatcher(name)},$proxyName',
       ],
       if (rawRules is List) ...rawRules,
     ];

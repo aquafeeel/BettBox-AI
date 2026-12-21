@@ -17,6 +17,8 @@ pub const SNAPSHOT_SCHEMA_VERSION: u32 = 4;
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GuardSnapshot {
+    #[serde(default)]
+    pub managed: Option<crate::managed::ManagedGuardStatus>,
     pub schema_version: u32,
     pub version: String,
     pub platform: String,

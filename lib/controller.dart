@@ -6,6 +6,7 @@ import 'dart:typed_data';
 
 import 'package:archive/archive_io.dart';
 import 'package:bett_box/ai_guard/config_apply.dart';
+import 'package:bett_box/ai_guard/managed_lock.dart';
 import 'package:bett_box/clash/clash.dart';
 import 'package:bett_box/enum/enum.dart';
 import 'package:bett_box/helper/helper.dart';
@@ -216,6 +217,11 @@ class AppController {
     bool setupConfig = true,
     bool refreshData = true,
   }) async {
+    if (managedProtectionLock.enabled) {
+      await clashService?.reStart();
+      await _initCore();
+      return;
+    }
     commonPrint.log('Restarting core');
     _invalidateCoreReads();
     _cancelDelayTests();
@@ -260,6 +266,10 @@ class AppController {
   }
 
   Future<void> _updateStatus(bool isStart) async {
+    if (managedProtectionLock.enabled) {
+      globalState.showNotifier(const ManagedProtectionActive().toString());
+      return;
+    }
     if (isStart) {
       await _fastStart();
       if (globalState.isStart) {
@@ -679,7 +689,9 @@ class AppController {
         final isInit = await clashCore.isInit;
         if (!isInit) {
           await clashCore.init();
-          await clashCore.setState(globalState.getCoreState());
+          if (!managedProtectionLock.enabled) {
+            await clashCore.setState(globalState.getCoreState());
+          }
         }
       } finally {
         _initCoreFuture = null;

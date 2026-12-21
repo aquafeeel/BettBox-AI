@@ -36,9 +36,24 @@ pub fn is_readonly_pipe_request(req: &PipeRequest) -> bool {
     matches!(
         req,
         PipeRequest::GetSnapshot
+            | PipeRequest::GetManagedStatus
             | PipeRequest::DiscoverBettboxSetup
             | PipeRequest::CheckLaunchGate { .. }
             | PipeRequest::QueryLogs { .. }
+    )
+}
+
+/// Guarded configuration changes require a high-integrity caller token even
+/// when the caller belongs to an active interactive session.
+pub fn requires_elevated_caller(req: &PipeRequest) -> bool {
+    matches!(
+        req,
+        PipeRequest::GuardedBegin { .. }
+            | PipeRequest::GuardedApply { .. }
+            | PipeRequest::GuardedCommit { .. }
+            | PipeRequest::GuardedCancel { .. }
+            | PipeRequest::SaveFeishuConfig { .. }
+            | PipeRequest::TestFeishu { .. }
     )
 }
 
@@ -146,7 +161,10 @@ mod win_impl {
     use windows::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
     };
-    use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows::Win32::Security::{
+        GetTokenInformation, RevertToSelf, TokenElevation, PSECURITY_DESCRIPTOR,
+        SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES,
         FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE, OPEN_EXISTING,
@@ -154,10 +172,12 @@ mod win_impl {
     };
     use windows::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientSessionId,
-        WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+        ImpersonateNamedPipeClient, WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+        PIPE_TYPE_BYTE, PIPE_WAIT,
     };
     use windows::Win32::System::Threading::{
-        CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
+        CreateEventW, GetCurrentThread, OpenThreadToken, ResetEvent, SetEvent,
+        WaitForMultipleObjects, WaitForSingleObject, INFINITE,
     };
     use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
@@ -234,6 +254,41 @@ mod win_impl {
                 "access denied: mutating IPC request from inactive Windows session {client_session} rejected"
             ))
         }
+    }
+
+    fn check_elevated_caller(pipe: HANDLE) -> Result<(), String> {
+        struct Revert;
+        impl Drop for Revert {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = RevertToSelf();
+                }
+            }
+        }
+        let denied =
+            || "Administrator approval is required for guarded configuration changes".to_string();
+        unsafe { ImpersonateNamedPipeClient(pipe) }.map_err(|_| denied())?;
+        let _revert = Revert;
+        let mut token = HANDLE::default();
+        unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token) }
+            .map_err(|_| denied())?;
+        let token = OwnedHandle(token);
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut returned = 0;
+        unsafe {
+            GetTokenInformation(
+                token.raw(),
+                TokenElevation,
+                Some(&mut elevation as *mut _ as *mut c_void),
+                std::mem::size_of_val(&elevation) as u32,
+                &mut returned,
+            )
+        }
+        .map_err(|_| denied())?;
+        if returned != std::mem::size_of_val(&elevation) as u32 || elevation.TokenIsElevated == 0 {
+            return Err(denied());
+        }
+        Ok(())
     }
 
     fn to_wide_null(s: &str) -> Vec<u16> {
@@ -627,22 +682,27 @@ mod win_impl {
 
             let response = match serde_json::from_slice::<PipeRequest>(&payload) {
                 Ok(req) => {
-                    if in_session_zero && !is_readonly_pipe_request(&req) {
-                        match check_session_zero_caller_allowed(pipe.raw()) {
-                            Ok(()) => coordinator.dispatch(req),
-                            Err(msg) => PipeResponse::Error {
-                                code: ErrorCode::Unsupported,
-                                message: msg,
-                                receipt: None,
-                            },
+                    let authorization = (|| {
+                        if requires_elevated_caller(&req) {
+                            check_elevated_caller(pipe.raw())?;
                         }
-                    } else {
-                        coordinator.dispatch(req)
+                        if in_session_zero && !is_readonly_pipe_request(&req) {
+                            check_session_zero_caller_allowed(pipe.raw())?;
+                        }
+                        Ok::<_, String>(())
+                    })();
+                    match authorization {
+                        Ok(()) => coordinator.dispatch(req),
+                        Err(msg) => PipeResponse::Error {
+                            code: ErrorCode::Unsupported,
+                            message: msg,
+                            receipt: None,
+                        },
                     }
                 }
-                Err(err) => PipeResponse::Error {
+                Err(_) => PipeResponse::Error {
                     code: ErrorCode::InvalidRequest,
-                    message: format!("invalid request JSON: {err}"),
+                    message: "Invalid request JSON".into(),
                     receipt: None,
                 },
             };

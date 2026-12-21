@@ -18,6 +18,9 @@ use crate::service_win;
 /// Parsed CLI command mode.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CliCommand {
+    ManagedMarker,
+    ManagedStatus,
+    ManagedRequest,
     Check { recheck: bool },
     Restore,
     Status,
@@ -78,6 +81,9 @@ pub fn parse_args(args: &[String]) -> Result<CliArgs, String> {
             "--check" | "check" => command = Some(CliCommand::Check { recheck }),
             "--restore" | "restore" => command = Some(CliCommand::Restore),
             "--status" | "status" => command = Some(CliCommand::Status),
+            "--managed-marker" => command = Some(CliCommand::ManagedMarker),
+            "--managed-status" => command = Some(CliCommand::ManagedStatus),
+            "--managed-request" => command = Some(CliCommand::ManagedRequest),
             "--version" | "-V" => command = Some(CliCommand::Version),
             "--help" | "-h" => command = Some(CliCommand::Help),
             "--recheck" => {
@@ -145,6 +151,19 @@ pub fn run_cli_with_executor(
     let data_dir = journal::resolve_data_dir(parsed.data_dir.as_deref().or(default_data_dir));
 
     match parsed.command {
+        CliCommand::ManagedMarker => run_managed_marker(),
+        CliCommand::ManagedStatus => run_managed_status(&pipe_name, parsed.timeout_ms),
+        CliCommand::ManagedRequest => {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            match std::io::stdin()
+                .take((crate::ipc_pipe::MAX_REQUEST_FRAME_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)
+            {
+                Ok(_) => run_managed_request(&pipe_name, parsed.timeout_ms, &bytes),
+                Err(_) => managed_error("Guarded request input is unavailable"),
+            }
+        }
         CliCommand::Version => CliOutput {
             exit_code: 0,
             json: None,
@@ -270,6 +289,10 @@ fn run_restore(
     timeout_ms: u32,
     offline_executor: &dyn RecoveryExecutor,
 ) -> CliOutput {
+    #[cfg(all(windows, not(test)))]
+    if crate::managed_runtime_win::machine_enrolled().unwrap_or(true) {
+        return managed_error("Service-owned residential protection is enrolled. Legacy restoration cannot release it");
+    }
     match PipeClient::connect(pipe_name, timeout_ms) {
         Ok(mut client) => {
             match client.call(&PipeRequest::DisarmAndRestoreFlowB {
@@ -366,6 +389,112 @@ fn run_restore(
             text: None,
             stderr: Some(err.to_string()),
         },
+    }
+}
+
+fn managed_error(message: &str) -> CliOutput {
+    CliOutput {
+        exit_code: 2,
+        json: Some(serde_json::json!({"status":"error","message":message})),
+        text: None,
+        stderr: None,
+    }
+}
+
+fn read_machine_marker() -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        crate::managed_runtime_win::machine_enrolled()
+    }
+    #[cfg(not(windows))]
+    {
+        Err("Windows is required".into())
+    }
+}
+
+fn run_managed_marker() -> CliOutput {
+    match read_machine_marker() {
+        Ok(enrolled) => CliOutput {
+            exit_code: 0,
+            json: Some(serde_json::json!({"enrolled":enrolled,"verified":true})),
+            text: None,
+            stderr: None,
+        },
+        Err(_) => CliOutput {
+            exit_code: 2,
+            json: Some(serde_json::json!({"enrolled":true,"verified":false})),
+            text: None,
+            stderr: None,
+        },
+    }
+}
+
+fn run_managed_status(pipe_name: &str, timeout_ms: u32) -> CliOutput {
+    let enrolled = read_machine_marker().unwrap_or(true);
+    match PipeClient::connect(pipe_name, timeout_ms)
+        .and_then(|mut c| c.call(&PipeRequest::GetManagedStatus))
+    {
+        Ok(PipeResponse::ManagedStatus { state }) => CliOutput {
+            exit_code: 0,
+            json: Some(
+                serde_json::json!({"daemon_online":true,"machine_enrolled":enrolled,"state":state}),
+            ),
+            text: None,
+            stderr: None,
+        },
+        _ => CliOutput {
+            exit_code: 2,
+            json: Some(
+                serde_json::json!({"daemon_online":false,"machine_enrolled":enrolled,"state":{"enrolled":enrolled,"phase":"offline","blocked_verified":false,"core_verified":false,"proxy_port":17890,"message":"The protection service is offline. Protection must be verified before use"}}),
+            ),
+            text: None,
+            stderr: None,
+        },
+    }
+}
+
+pub fn parse_managed_input(bytes: &[u8]) -> Result<PipeRequest, String> {
+    if bytes.is_empty() || bytes.len() > crate::ipc_pipe::MAX_REQUEST_FRAME_BYTES {
+        return Err("Guarded request input exceeds the allowed size".into());
+    }
+    let request: PipeRequest =
+        serde_json::from_slice(bytes).map_err(|_| "Invalid guarded request input".to_string())?;
+    if !matches!(
+        request,
+        PipeRequest::GetManagedStatus
+            | PipeRequest::GuardedBegin { .. }
+            | PipeRequest::GuardedApply { .. }
+            | PipeRequest::GuardedCommit { .. }
+            | PipeRequest::GuardedCancel { .. }
+            | PipeRequest::SaveFeishuConfig { .. }
+            | PipeRequest::TestFeishu { .. }
+    ) {
+        return Err(
+            "This CLI mode accepts only guarded configuration and notification requests".into(),
+        );
+    }
+    Ok(request)
+}
+
+fn run_managed_request(pipe_name: &str, timeout_ms: u32, bytes: &[u8]) -> CliOutput {
+    let request = match parse_managed_input(bytes) {
+        Ok(req) => req,
+        Err(error) => return managed_error(&error),
+    };
+    match PipeClient::connect(pipe_name, timeout_ms).and_then(|mut c| c.call(&request)) {
+        Ok(response) => {
+            let success = !matches!(&response, PipeResponse::Error { .. })
+                && !matches!(&response,PipeResponse::GuardedHold{receipt} if !receipt.blocked||!receipt.cancelled);
+            CliOutput {
+                exit_code: if success { 0 } else { 2 },
+                json: serde_json::to_value(response).ok(),
+                text: None,
+                stderr: None,
+            }
+        }
+        Err(_) => managed_error(
+            "The protection service did not confirm this request. Keep protected applications held",
+        ),
     }
 }
 
@@ -673,7 +802,12 @@ mod tests {
             assert_eq!(json["verified"], !fail_cleanup);
             assert_eq!(json["disarm_marked"], !fail_cleanup);
             assert_eq!(
-                executor.state.lock().unwrap().strict_egress_rules.is_empty(),
+                executor
+                    .state
+                    .lock()
+                    .unwrap()
+                    .strict_egress_rules
+                    .is_empty(),
                 !fail_cleanup
             );
             assert_eq!(
@@ -681,8 +815,14 @@ mod tests {
                 !fail_cleanup
             );
             assert_eq!(
-                executor.state.lock().unwrap().calls.iter()
-                    .filter(|call| call.as_str() == "clear_strict_egress_rules").count(),
+                executor
+                    .state
+                    .lock()
+                    .unwrap()
+                    .calls
+                    .iter()
+                    .filter(|call| call.as_str() == "clear_strict_egress_rules")
+                    .count(),
                 1
             );
             if fail_cleanup {
@@ -702,7 +842,12 @@ mod tests {
         let report = journal::heal_offline(&JournalStore::new(dir.path()), &executor);
         assert!(report.ok && report.verified);
         assert_eq!(executor.state.lock().unwrap().strict_egress_rules.len(), 1);
-        assert!(!executor.state.lock().unwrap().calls.iter()
+        assert!(!executor
+            .state
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
             .any(|call| call == "clear_strict_egress_rules"));
     }
 

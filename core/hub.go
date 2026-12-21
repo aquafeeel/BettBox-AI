@@ -93,9 +93,11 @@ func handleInitClash(paramsString string) bool {
 		toolbox.InitTrafficStats(params.HomeDir)
 		toolbox.InitKvStore(params.HomeDir)
 		isInit = true
-		ensureLogSubscriber()
-		initPermissionGuard(params.HomeDir)
-		startIPv6Monitor()
+		if !managedMode {
+			ensureLogSubscriber()
+			initPermissionGuard(params.HomeDir)
+			startIPv6Monitor()
+		}
 	}
 	return isInit
 }

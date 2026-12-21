@@ -1,57 +1,95 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:bett_box/ai_guard/ai_guard.dart';
+import 'package:bett_box/ai_guard/managed_bridge.dart';
 import 'package:bett_box/ai_guard/ip_reputation_runtime.dart';
 
 import 'residential_draft.dart';
 import 'ip_reputation.dart';
 
 class AiGuardView extends StatefulWidget {
-  const AiGuardView({super.key, this.loadStatus, this.loadBase});
+  const AiGuardView({
+    super.key,
+    this.loadStatus,
+    this.loadManagedStatus,
+    this.loadBase,
+  });
+
+  /// Kept for older snapshot-view tests and compatibility callers.
   final Future<AiGuardSnapshot> Function()? loadStatus;
+  final Future<ManagedGuardSnapshot> Function()? loadManagedStatus;
   final Future<Map<String, Object?>> Function()? loadBase;
+
   @override
   State<AiGuardView> createState() => _AiGuardViewState();
 }
 
 class _AiGuardViewState extends State<AiGuardView> {
-  late Future<AiGuardSnapshot> _status;
+  late Future<ManagedGuardSnapshot> _managedStatus;
+  late Future<AiGuardSnapshot>? _legacyStatus;
+
   @override
   void initState() {
     super.initState();
-    _status = _loadStatus();
+    _managedStatus = _loadManagedStatus();
+    _legacyStatus = widget.loadStatus == null ? null : _loadLegacyStatus();
   }
 
-  Future<AiGuardSnapshot> _loadStatus() async {
+  Future<ManagedGuardSnapshot> _loadManagedStatus() async {
     try {
-      return await (widget.loadStatus ?? AiGuardBridge().readStatus)();
+      return await (widget.loadManagedStatus ??
+          ManagedGuardBridge().readStatus)();
+    } catch (_) {
+      return const ManagedGuardSnapshot();
+    }
+  }
+
+  Future<AiGuardSnapshot> _loadLegacyStatus() async {
+    try {
+      return await widget.loadStatus!();
     } catch (_) {
       return const AiGuardSnapshot(availability: AiGuardAvailability.failed);
     }
   }
 
-  String _message(AiGuardSnapshot? value) {
+  String _legacyMessage(AiGuardSnapshot? value) {
     if (value == null) return '无法确认保护状态';
     if (value.availability != AiGuardAvailability.online) {
       return switch (value.availability) {
         AiGuardAvailability.unsupported => '当前系统暂不支持 AI 保护服务',
-        AiGuardAvailability.notInstalled => '尚未安装配套保护组件，请继续使用现有 ClaudeGuard',
+        AiGuardAvailability.notInstalled => '尚未安装配套保护组件',
         AiGuardAvailability.timeout => '保护服务响应超时，请检查服务后重试',
         AiGuardAvailability.invalidResponse => '保护服务返回格式异常，请核对组件版本',
         AiGuardAvailability.failed => '读取保护状态失败，请检查服务后重试',
-        _ => '保护服务不可用，无法确认保护状态',
+        _ => '保护服务不可用，无法确认状态',
       };
     }
-    return value.passed ? '后台报告最近一次检查通过' : '保护尚未通过核验';
+    return value.passed ? '后台最近一次检查通过' : '保护尚未通过核验';
+  }
+
+  String _managedMessage(ManagedGuardSnapshot? value) {
+    if (value == null || !value.online) {
+      if (value?.enrolled == true) return '服务离线，已登记软件保持阻断。请恢复服务后再启动受保护软件。';
+      return '配套服务尚未安装。开启保护时会请求管理员确认。';
+    }
+    if (value.active) {
+      return '保护中，出口 ${value.expectedIp} 已核验，${value.programPaths.length} 个软件受保护。';
+    }
+    if (value.enrolled && (value.blockedVerified || value.phase == 'held')) {
+      return '已阻断，受保护软件保持断网。恢复固定出口并完成核验后自动恢复。';
+    }
+    return '服务在线，尚未启用受保护软件。';
   }
 
   @override
   Widget build(BuildContext context) => ListView(
     padding: const EdgeInsets.all(24),
     children: [
-      Text('AI 保护', style: Theme.of(context).textTheme.headlineMedium),
+      Text('住宅线路保护', style: Theme.of(context).textTheme.headlineMedium),
+      const SizedBox(height: 8),
+      const Text('为固定住宅出口设置断网保护，避免住宅链路故障时应用绕行到其他网络。'),
       const SizedBox(height: 16),
-      FutureBuilder<AiGuardSnapshot>(
-        future: _status,
+      FutureBuilder<ManagedGuardSnapshot>(
+        future: _managedStatus,
         builder: (context, snapshot) => Card(
           child: Padding(
             padding: const EdgeInsets.all(20),
@@ -60,43 +98,66 @@ class _AiGuardViewState extends State<AiGuardView> {
               children: [
                 Text(
                   snapshot.connectionState == ConnectionState.waiting
-                      ? '正在连接保护服务…'
-                      : _message(snapshot.data),
+                      ? '正在读取服务状态…'
+                      : _managedMessage(snapshot.data),
+                  style: Theme.of(context).textTheme.titleMedium,
                 ),
-                const SizedBox(height: 12),
-                const Text('此处仅显示后台快照，不能作为自动放行应用的依据。'),
+                if (snapshot.data case final status?
+                    when status.online && status.enrolled) ...[
+                  const SizedBox(height: 10),
+                  Text('状态 ${status.phase} · 保护端口 ${status.proxyPort}'),
+                  if (status.observedIp != null)
+                    Text('最近实测出口 ${status.observedIp}'),
+                  if (status.checkedAt != null)
+                    Text('最近核验 ${status.checkedAt!.toLocal()}'),
+                  if (status.labBuild) const Text('当前服务为隔离实验室构建，不能用于真实软件账号。'),
+                ],
                 const SizedBox(height: 12),
                 OutlinedButton.icon(
                   onPressed: snapshot.connectionState == ConnectionState.waiting
                       ? null
-                      : () => setState(() {
-                          _status = _loadStatus();
-                        }),
+                      : () {
+                          setState(() {
+                            _managedStatus = _loadManagedStatus();
+                          });
+                        },
                   icon: const Icon(Icons.refresh),
-                  label: const Text('刷新状态'),
+                  label: const Text('刷新保护状态'),
                 ),
               ],
             ),
           ),
         ),
       ),
+      if (_legacyStatus case final legacy?) ...[
+        const SizedBox(height: 8),
+        FutureBuilder<AiGuardSnapshot>(
+          future: legacy,
+          builder: (context, snapshot) => Card(
+            child: ListTile(
+              title: Text(_legacyMessage(snapshot.data)),
+              subtitle: const Text('兼容状态来源'),
+              trailing: OutlinedButton.icon(
+                onPressed: () {
+                  setState(() {
+                    _legacyStatus = _loadLegacyStatus();
+                  });
+                },
+                icon: const Icon(Icons.refresh),
+                label: const Text('刷新状态'),
+              ),
+            ),
+          ),
+        ),
+      ],
       const SizedBox(height: 24),
       IpReputationView(
         loadNodes: loadReputationNodes,
         check: checkNodeReputation,
       ),
       const SizedBox(height: 24),
-      Text('固定住宅 IP 设置流程', style: Theme.of(context).textTheme.titleLarge),
-      const SizedBox(height: 12),
-      const Text('1. 导入机场订阅\n2. 选择前置节点并填写住宅代理\n3. 选择需要保护的软件\n4. 核验实际出口后开启保护'),
-      const SizedBox(height: 16),
-      if (widget.loadBase != null) ...[
+      if (widget.loadBase != null)
         ResidentialDraftView(loadBase: widget.loadBase!),
-        const SizedBox(height: 16),
-      ],
-      const Text(
-        '开发预览版目前接入只读状态。统一配置、后台安装和保护启停尚未接入，请继续使用现有 ClaudeGuard 管理保护。此页面不会修改代理或防火墙，也不会自动启动 AI 软件。',
-      ),
     ],
   );
 }

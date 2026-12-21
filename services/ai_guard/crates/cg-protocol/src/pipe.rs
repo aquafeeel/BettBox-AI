@@ -36,6 +36,19 @@ pub enum ErrorCode {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum PipeRequest {
+    GetManagedStatus,
+    GuardedBegin {
+        request: crate::managed::GuardedConfigRequest,
+    },
+    GuardedApply {
+        receipt: crate::managed::GuardedConfigReceipt,
+    },
+    GuardedCommit {
+        receipt: crate::managed::GuardedConfigReceipt,
+    },
+    GuardedCancel {
+        request_id: String,
+    },
     GetSnapshot,
     RecheckNow {
         #[serde(default)]
@@ -148,6 +161,15 @@ pub enum PipeRequest {
 #[serde(tag = "status", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
 pub enum PipeResponse {
+    ManagedStatus {
+        state: crate::managed::ManagedGuardStatus,
+    },
+    GuardedReceipt {
+        receipt: crate::managed::GuardedConfigReceipt,
+    },
+    GuardedHold {
+        receipt: crate::managed::GuardedConfigHoldReceipt,
+    },
     BettboxSetup {
         nodes: Vec<MihomoNodeInfo>,
         note: String,
@@ -545,12 +567,16 @@ mod tests {
         assert_eq!(read_back, resp);
 
         // Partial frame in try_decode_frame
-        assert!(try_decode_frame::<PipeResponse>(&buf[..3])
-            .expect("short header")
-            .is_none());
-        assert!(try_decode_frame::<PipeResponse>(&buf[..buf.len() - 1])
-            .expect("short body")
-            .is_none());
+        assert!(
+            try_decode_frame::<PipeResponse>(&buf[..3])
+                .expect("short header")
+                .is_none()
+        );
+        assert!(
+            try_decode_frame::<PipeResponse>(&buf[..buf.len() - 1])
+                .expect("short body")
+                .is_none()
+        );
 
         // Exact frame rejects trailing bytes
         buf.push(b' ');

@@ -18,7 +18,7 @@ import (
 )
 
 var (
-	conn   net.Conn
+	conn   io.ReadWriteCloser
 	connMu sync.Mutex
 
 	requestQueueMu      sync.Mutex
@@ -132,7 +132,10 @@ func startServer(arg string) {
 	defer func() {
 		_ = conn.Close()
 	}()
+	serveFrames()
+}
 
+func serveFrames() {
 	for {
 		data, err := readFrame(conn)
 		if err != nil {

@@ -163,7 +163,6 @@ void main() {
       }
       for (final names in <List<String>>[
         [],
-        ['Claude.exe,DIRECT'],
         ['../Claude.exe'],
         ['*'],
         ['Claude.exe\nMATCH,DIRECT'],
@@ -216,5 +215,13 @@ void main() {
         isA<Map<String, Object?>>(),
       );
     }
+  });
+  test('escapes Unicode and punctuation in selected executable names', () {
+    final result = build(names: ['AI, Helper (CN).exe']);
+    expect(result['rules'], [
+      r'AND,((PROCESS-NAME-REGEX,^ai\x2c helper \x28cn\x29\.exe$),(NETWORK,UDP)),REJECT',
+      r'PROCESS-NAME-REGEX,^ai\x2c helper \x28cn\x29\.exe$,BettBox-AI-Residential',
+      'MATCH,DIRECT',
+    ]);
   });
 }

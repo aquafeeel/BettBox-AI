@@ -114,18 +114,21 @@ install(PROGRAMS "${CLASH_DIR}/BettboxHelperService.exe" DESTINATION "${INSTALL_
 install(FILES "WindowsLoopbackManager.exe" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
   COMPONENT Runtime)
 
-# Source-built AI backend is development-only until service security and the
-# unified installer have passed acceptance. No service is started by packaging.
+# Bundle the service-owned residential route backend in every Windows build.
+# Service installation still occurs only after an explicit user action and UAC.
 set(AI_GUARD_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../libclash/windows/claudeguard")
 if(EXISTS "${AI_GUARD_DIR}/build-info.json")
   install(FILES
     "${AI_GUARD_DIR}/claudeguard-cli.exe"
     "${AI_GUARD_DIR}/claudeguard-daemon.exe"
+    "${AI_GUARD_DIR}/BettBoxAIGuardedCore.exe"
     "${AI_GUARD_DIR}/LICENSE"
     "${AI_GUARD_DIR}/UPSTREAM.txt"
     "${AI_GUARD_DIR}/build-info.json"
     DESTINATION "${INSTALL_BUNDLE_LIB_DIR}/claudeguard"
-    CONFIGURATIONS Debug
+    COMPONENT Runtime)
+  install(DIRECTORY "${AI_GUARD_DIR}/resources/"
+    DESTINATION "${INSTALL_BUNDLE_LIB_DIR}/claudeguard/resources"
     COMPONENT Runtime)
 endif()
 

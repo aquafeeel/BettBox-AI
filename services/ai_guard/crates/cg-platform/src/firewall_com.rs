@@ -601,11 +601,19 @@ mod win_impl {
     }
 
     impl FirewallEngine for ComFirewallEngine {
-        fn apply_strict_egress(&self, programs: &[PathBuf], proxy_port: u16) -> PlatformResult<Coverage> {
+        fn apply_strict_egress(
+            &self,
+            programs: &[PathBuf],
+            proxy_port: u16,
+        ) -> PlatformResult<Coverage> {
             crate::egress_win::apply(programs, proxy_port)
         }
 
-        fn verify_strict_egress(&self, programs: &[PathBuf], proxy_port: u16) -> PlatformResult<Coverage> {
+        fn verify_strict_egress(
+            &self,
+            programs: &[PathBuf],
+            proxy_port: u16,
+        ) -> PlatformResult<Coverage> {
             crate::egress_win::verify(programs, proxy_port)
         }
 

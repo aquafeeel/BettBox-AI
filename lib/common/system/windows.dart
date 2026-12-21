@@ -27,7 +27,7 @@ class Windows {
 
     final setProcessInformation = kernel32
         .lookupFunction<
-          Int32 Function(
+          IntPtr Function(
             IntPtr hProcess,
             Int32 processInformationClass,
             Pointer<Void> processInformation,

@@ -9,7 +9,8 @@ GuardedConfigRequest request() => GuardedConfigRequest(
     'password': 'test-only-secret',
     'rules': ['MATCH,REJECT'],
   },
-  expectedIp: '198.51.100.10',
+  expectedIp: '8.8.8.8',
+  programPaths: const [r'C:\Apps\Claude.exe'],
 );
 
 class TestBackend implements GuardedConfigBackend {
@@ -92,13 +93,86 @@ class TestBackend implements GuardedConfigBackend {
 }
 
 void main() {
+  test(
+    'request binds immutable exact executable paths and rejects unsafe scope',
+    () {
+      final paths = [r'C:\Apps\Claude.exe'];
+      final original = GuardedConfigRequest(
+        candidate: {},
+        expectedIp: '8.8.8.8',
+        programPaths: paths,
+      );
+      paths[0] = r'C:\Apps\Other.exe';
+      expect(original.programPaths, [r'C:\Apps\Claude.exe']);
+      expect(() => original.programPaths.clear(), throwsUnsupportedError);
+      final changed = GuardedConfigRequest(
+        candidate: {},
+        expectedIp: '8.8.8.8',
+        programPaths: paths,
+      );
+      expect(changed.digest, isNot(original.digest));
+      for (final invalid in <List<String>>[
+        [],
+        ['Claude.exe'],
+        [r'\\server\Claude.exe'],
+        [r'C:\Apps\..\Claude.exe'],
+        [r'C:\Apps\Claude.exe:stream'],
+        [r'C:\Apps\Claude.exe,REJECT'],
+      ]) {
+        expect(
+          () => GuardedConfigRequest(
+            candidate: {},
+            expectedIp: '8.8.8.8',
+            programPaths: invalid,
+          ),
+          throwsFormatException,
+        );
+      }
+      expect(
+        () => GuardedConfigRequest(
+          candidate: {},
+          expectedIp: '::1',
+          programPaths: const [r'C:\Apps\Claude.exe'],
+        ),
+        throwsFormatException,
+      );
+      for (final reserved in [
+        '0.1.2.3',
+        '10.0.0.1',
+        '100.64.0.1',
+        '127.0.0.1',
+        '169.254.1.2',
+        '172.16.0.1',
+        '192.0.0.1',
+        '192.0.2.1',
+        '192.88.99.1',
+        '192.168.1.1',
+        '198.18.0.1',
+        '198.51.100.1',
+        '203.0.113.1',
+        '224.0.0.1',
+        '240.0.0.1',
+      ]) {
+        expect(
+          () => GuardedConfigRequest(
+            candidate: const {},
+            expectedIp: reserved,
+            programPaths: const [r'C:\Apps\Claude.exe'],
+          ),
+          throwsFormatException,
+          reason: '$reserved is not a public expected exit',
+        );
+      }
+    },
+  );
   test('candidate is immutable, redacted and bound to the expected egress', () {
     final source = <String, Object?>{
       'nested': {'password': 'test-only-secret'},
     };
     final first = GuardedConfigRequest(
       candidate: source,
-      expectedIp: '198.51.100.10',
+      expectedIp: '8.8.8.8',
+      programPaths: const [r'C:\Apps\Claude.exe'],
     );
     (source['nested'] as Map)['password'] = 'modified';
     final decoded = jsonDecode(first.candidateJson) as Map<String, Object?>;
@@ -109,24 +183,31 @@ void main() {
     expect(first.toString(), isNot(contains('test-only-secret')));
     final same = GuardedConfigRequest(
       candidate: jsonDecode(first.candidateJson) as Map<String, Object?>,
-      expectedIp: '198.51.100.10',
+      expectedIp: '8.8.8.8',
+      programPaths: const [r'C:\Apps\Claude.exe'],
     );
     final changedIp = GuardedConfigRequest(
       candidate: jsonDecode(first.candidateJson) as Map<String, Object?>,
-      expectedIp: '198.51.100.11',
+      expectedIp: '8.8.4.4',
+      programPaths: const [r'C:\Apps\Claude.exe'],
     );
     expect(first.id, matches(RegExp(r'^[a-f0-9]{64}$')));
     expect(same.id, isNot(first.id));
     expect(same.digest, first.digest);
     expect(changedIp.digest, isNot(first.digest));
     expect(
-      () => GuardedConfigRequest(candidate: {}, expectedIp: 'example.com'),
+      () => GuardedConfigRequest(
+        candidate: {},
+        expectedIp: 'example.com',
+        programPaths: const [r'C:\Apps\Claude.exe'],
+      ),
       throwsFormatException,
     );
     expect(
       () => GuardedConfigRequest(
         candidate: {'unsupported': Object()},
-        expectedIp: '198.51.100.10',
+        expectedIp: '8.8.8.8',
+        programPaths: const [r'C:\Apps\Claude.exe'],
       ),
       throwsFormatException,
     );

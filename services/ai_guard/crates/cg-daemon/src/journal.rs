@@ -83,7 +83,7 @@ fn is_default_programdata_claudeguard_dir(dir: &Path) -> bool {
 }
 
 #[cfg(windows)]
-fn apply_protected_system_admin_dacl(dir: &Path) -> Result<(), String> {
+pub(crate) fn apply_protected_system_admin_dacl(dir: &Path) -> Result<(), String> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
@@ -816,8 +816,13 @@ impl RecoveryExecutor for PlatformRecoveryExecutor {
     fn list_startup_firewall_rules(&self) -> Result<Vec<String>, String> {
         let firewall = self.driver.firewall();
         let mut names = Vec::new();
-        for prefix in ["BettBoxAI-Guard", cg_platform::egress_win::STRICT_EGRESS_RULE_PREFIX] {
-            let rules = firewall.enumerate_rules(prefix).map_err(|err| err.to_string())?;
+        for prefix in [
+            "BettBoxAI-Guard",
+            cg_platform::egress_win::STRICT_EGRESS_RULE_PREFIX,
+        ] {
+            let rules = firewall
+                .enumerate_rules(prefix)
+                .map_err(|err| err.to_string())?;
             names.extend(rules.into_iter().map(|rule| rule.name));
         }
         Ok(names)
@@ -982,11 +987,19 @@ pub fn heal_on_startup(store: &JournalStore, executor: &dyn RecoveryExecutor) ->
     match store.load() {
         LoadedJournal::NotFound => {}
         LoadedJournal::Uncommitted(_) | LoadedJournal::Committed(_) => {
-            report.push("preserve_journal", false, "Recovery journal retained for explicit recovery");
+            report.push(
+                "preserve_journal",
+                false,
+                "Recovery journal retained for explicit recovery",
+            );
         }
         LoadedJournal::Corrupt(_) => {
             report.status = HealStatus::CorruptJournal;
-            report.push("preserve_journal", false, "Corrupt recovery journal retained");
+            report.push(
+                "preserve_journal",
+                false,
+                "Corrupt recovery journal retained",
+            );
         }
         LoadedJournal::Unreadable(_) => {
             report.push("read_journal", false, "Recovery journal could not be read");
@@ -996,10 +1009,18 @@ pub fn heal_on_startup(store: &JournalStore, executor: &dyn RecoveryExecutor) ->
         Ok(rules) => {
             report.remaining_rules = rules;
             if !report.remaining_rules.is_empty() {
-                report.push("preserve_rules", false, "Existing protection rules retained");
+                report.push(
+                    "preserve_rules",
+                    false,
+                    "Existing protection rules retained",
+                );
             }
         }
-        Err(_) => report.push("inspect_rules", false, "Firewall inventory could not be verified"),
+        Err(_) => report.push(
+            "inspect_rules",
+            false,
+            "Firewall inventory could not be verified",
+        ),
     }
     report.verified = report.ok;
     if report.ok {
@@ -1377,8 +1398,13 @@ pub(crate) mod tests {
             if st.fail_list_rules {
                 return Err("mock COM query failure".into());
             }
-            Ok(st.firewall_rules.iter().filter(|name| is_managed_firewall_rule(name))
-                .chain(st.strict_egress_rules.iter()).cloned().collect())
+            Ok(st
+                .firewall_rules
+                .iter()
+                .filter(|name| is_managed_firewall_rule(name))
+                .chain(st.strict_egress_rules.iter())
+                .cloned()
+                .collect())
         }
 
         fn clear_strict_egress_rules(&self) -> Result<usize, String> {
@@ -1739,8 +1765,12 @@ pub(crate) mod tests {
 
     #[test]
     fn managed_rule_filter_accepts_leak_shield_prefix_and_coexisting_tx_preserves_baseline() {
-        assert!(is_managed_firewall_rule("BettBoxAI-Guard Lockdown (claude)"));
-        assert!(is_managed_firewall_rule("BettBoxAI-Guard-Shield-QUIC-claude-0"));
+        assert!(is_managed_firewall_rule(
+            "BettBoxAI-Guard Lockdown (claude)"
+        ));
+        assert!(is_managed_firewall_rule(
+            "BettBoxAI-Guard-Shield-QUIC-claude-0"
+        ));
         assert!(!is_managed_firewall_rule("BettBoxAI-Guard-Shield-"));
         assert!(!is_managed_firewall_rule("BettBoxAI-Guard "));
         assert!(!is_managed_firewall_rule("ClaudeGuardUnrelated"));

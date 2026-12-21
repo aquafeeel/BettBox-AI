@@ -119,6 +119,16 @@ END
 }
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=BETTBOX_AI_MANAGED_CORE_SHA256");
+    println!(
+        "cargo:rustc-env=BETTBOX_AI_MANAGED_CORE_SHA256={}",
+        env::var("BETTBOX_AI_MANAGED_CORE_SHA256").unwrap_or_default()
+    );
+    println!("cargo:rerun-if-env-changed=BETTBOX_AI_MANAGED_RESOURCES_JSON");
+    println!(
+        "cargo:rustc-env=BETTBOX_AI_MANAGED_RESOURCES_JSON={}",
+        env::var("BETTBOX_AI_MANAGED_RESOURCES_JSON").unwrap_or_else(|_| "{}".into())
+    );
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=Cargo.toml");
 

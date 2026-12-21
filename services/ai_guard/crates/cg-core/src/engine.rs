@@ -232,6 +232,7 @@ impl EngineState {
     /// Projects an immutable UI [`GuardSnapshot`] without triggering any OS or network calls.
     pub fn to_snapshot(&self, now_secs: u64, agents: Vec<AgentRuntimeStatus>) -> GuardSnapshot {
         GuardSnapshot {
+            managed: None,
             schema_version: SNAPSHOT_SCHEMA_VERSION,
             version: self.version.clone(),
             platform: self.platform.clone(),

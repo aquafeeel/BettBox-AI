@@ -10,7 +10,9 @@ use std::sync::mpsc;
 use std::sync::Arc;
 
 use crate::coordinator::{try_start_coordinator_with, CoordinatorActor, CoordinatorHandle};
-use crate::engine_runtime::{BackgroundMonitorHandle, ProbeRunner, RealEngineActor};
+#[cfg(any(not(windows), test))]
+use crate::engine_runtime::RealEngineActor;
+use crate::engine_runtime::{BackgroundMonitorHandle, ProbeRunner};
 use crate::ipc_pipe::PipeServer;
 use crate::journal::{HealReport, RecoveryExecutor};
 use cg_platform::PlatformDriver;
@@ -102,6 +104,48 @@ pub fn format_service_binary_path(exe_path: &Path) -> Result<String, String> {
     sanitize_service_exe_str(raw)
 }
 
+/// Validates the immutable install location used by the UI's guarded-service
+/// installer. This intentionally rejects portable/AppData installs because a
+/// LocalSystem service must never execute binaries writable by a standard user.
+#[cfg(windows)]
+pub fn validate_managed_service_install_path(
+    exe_path: &Path,
+    program_files: &[PathBuf],
+) -> Result<(), String> {
+    let canonical = std::fs::canonicalize(exe_path)
+        .map_err(|_| "Managed protection must be installed from Program Files".to_string())?;
+    if !canonical
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("claudeguard-daemon.exe"))
+        || crate::journal::has_reparse_point_in_chain(&canonical)
+        || !program_files
+            .iter()
+            .any(|root| canonical.starts_with(root) && canonical != *root)
+    {
+        return Err(
+            "Managed protection must be installed from a non-reparse Program Files directory"
+                .to_string(),
+        );
+    }
+    let directory = canonical
+        .parent()
+        .ok_or_else(|| "Invalid managed install directory".to_string())?;
+    for required in [
+        "BettBoxAIGuardedCore.exe",
+        "resources\\ASN.mmdb",
+        "resources\\BundleMRS.7z",
+        "resources\\geoip.metadb",
+        "resources\\GeoSite.dat",
+    ] {
+        let path = directory.join(required);
+        if crate::journal::has_reparse_point_in_chain(&path) || !path.is_file() {
+            return Err("Managed protection files are incomplete or unsafe".to_string());
+        }
+    }
+    Ok(())
+}
+
 /// Returns true when `event_type` under `SERVICE_CONTROL_POWEREVENT` indicates OS sleep/hibernate wake.
 pub fn is_power_resume_event(control_code: u32, event_type: u32) -> bool {
     const CTRL_POWEREVENT: u32 = 0x0000_000D;
@@ -162,6 +206,7 @@ pub struct DaemonRuntime {
     coordinator: CoordinatorHandle,
     pipe_server: PipeServer,
     monitor: Option<BackgroundMonitorHandle>,
+    managed_monitor: Option<crate::managed_actor::ManagedMonitor>,
 }
 
 impl DaemonRuntime {
@@ -180,20 +225,58 @@ impl DaemonRuntime {
         crate::journal::ensure_secure_data_dir(&config.data_dir)?;
         let data_dir = config.data_dir.clone();
         let bg_driver = driver.clone();
-        let (coordinator, (heal_report, process_scanner, bettbox)) =
+        let (coordinator, (heal_report, legacy_background)) =
             try_start_coordinator_with(|event_tx| {
-                let boot = RealEngineActor::bootstrap(
-                    data_dir,
-                    driver,
-                    probe_runner,
-                    recovery_executor,
-                    event_tx,
-                )?;
-                Ok::<_, String>((
-                    boot.initial_snapshot,
-                    Box::new(boot.actor) as Box<dyn CoordinatorActor>,
-                    (boot.heal_report, boot.process_scanner, boot.bettbox),
-                ))
+                #[cfg(all(windows, not(test)))]
+                {
+                    let heal_report = crate::journal::heal_on_startup(
+                        &crate::journal::JournalStore::new(&data_dir),
+                        &*recovery_executor,
+                    );
+                    if !heal_report.ok || !heal_report.verified {
+                        return Err(heal_report.summary);
+                    }
+                    let (native, record, boot_id) =
+                        crate::managed_runtime_win::NativeManagedDriver::open(&data_dir)?;
+                    let managed =
+                        crate::managed_config::ManagedConfigEngine::new(native, record, boot_id)?;
+                    let actor = crate::managed_actor::ManagedActor::new(managed, None, &data_dir);
+                    let mut initial = crate::protocol::GuardSnapshot::default();
+                    actor.decorate_snapshot(&mut initial);
+                    // Legacy journals and rules are verified before the managed
+                    // actor opens. No legacy worker may mutate the owned core.
+                    let _ = (driver, probe_runner, event_tx);
+                    Ok::<_, String>((
+                        initial,
+                        Box::new(actor) as Box<dyn CoordinatorActor>,
+                        (
+                            heal_report,
+                            None::<(
+                                Arc<cg_platform::process_win::ProcessScanner>,
+                                Arc<crate::bettbox_store::BettboxStore>,
+                            )>,
+                        ),
+                    ))
+                }
+                #[cfg(any(not(windows), test))]
+                {
+                    let boot = RealEngineActor::bootstrap(
+                        data_dir.clone(),
+                        driver,
+                        probe_runner,
+                        recovery_executor,
+                        event_tx,
+                    )?;
+                    let (initial_snapshot, actor) = (
+                        boot.initial_snapshot,
+                        Box::new(boot.actor) as Box<dyn CoordinatorActor>,
+                    );
+                    Ok::<_, String>((
+                        initial_snapshot,
+                        actor,
+                        (boot.heal_report, Some((boot.process_scanner, boot.bettbox))),
+                    ))
+                }
             })?;
 
         let pipe_server = match PipeServer::start(&config.pipe_name, coordinator.clone()) {
@@ -207,7 +290,9 @@ impl DaemonRuntime {
             }
         };
 
-        let monitor = if config.enable_background_loop {
+        let monitor = if let Some((process_scanner, bettbox)) =
+            legacy_background.filter(|_| config.enable_background_loop)
+        {
             Some(BackgroundMonitorHandle::start_with_bettbox(
                 coordinator.clone(),
                 bg_driver,
@@ -222,12 +307,26 @@ impl DaemonRuntime {
             None
         };
 
+        let managed_monitor = if config.enable_background_loop {
+            match crate::managed_actor::ManagedMonitor::start(coordinator.clone()) {
+                Ok(m) => Some(m),
+                Err(err) => {
+                    coordinator.shutdown();
+                    pipe_server.shutdown();
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+
         Ok(Self {
             config,
             heal_report,
             coordinator,
             pipe_server,
             monitor,
+            managed_monitor,
         })
     }
 
@@ -259,6 +358,9 @@ impl DaemonRuntime {
     /// - [`StopBehavior::PreserveFailClosed`]: Stops background loop, pipe server, and coordinator
     ///   while preserving active protection and WAL journal on disk for next-boot `heal_on_startup()`.
     pub fn shutdown_graceful(self, behavior: StopBehavior) -> Result<(), String> {
+        if let Some(mut monitor) = self.managed_monitor {
+            monitor.shutdown();
+        }
         if let Some(monitor) = self.monitor {
             monitor.shutdown();
         }
@@ -337,6 +439,42 @@ mod win_service {
         SERVICE_STATUS_HANDLE, SERVICE_STATUS_PROCESS, SERVICE_STOPPED, SERVICE_STOP_PENDING,
         SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
     };
+
+    /// Registers the managed guard only when the complete application bundle
+    /// is under a Windows Program Files known folder.
+    pub fn install_managed_service() -> Result<ServiceInstallStatus, String> {
+        if !cg_platform::access_win::is_elevated().unwrap_or(false) {
+            return Err("Administrator approval is required to install network protection".into());
+        }
+        let exe = std::env::current_exe()
+            .map_err(|_| "Cannot locate the protection service".to_string())?;
+        let program_files = [
+            windows::Win32::UI::Shell::FOLDERID_ProgramFiles,
+            windows::Win32::UI::Shell::FOLDERID_ProgramFilesX86,
+        ]
+        .into_iter()
+        .filter_map(|folder| known_folder_path(&folder).ok())
+        .collect::<Vec<_>>();
+        validate_managed_service_install_path(&exe, &program_files)?;
+        install_service(&exe, true)
+    }
+
+    fn known_folder_path(folder: &windows::core::GUID) -> Result<PathBuf, String> {
+        use windows::Win32::Foundation::HANDLE;
+        let value = unsafe {
+            windows::Win32::UI::Shell::SHGetKnownFolderPath(
+                folder,
+                windows::Win32::UI::Shell::KNOWN_FOLDER_FLAG(0),
+                HANDLE::default(),
+            )
+        }
+        .map_err(|_| "Cannot verify the Program Files install directory".to_string())?;
+        let result = unsafe { value.to_string() }
+            .map(PathBuf::from)
+            .map_err(|_| "Invalid Program Files path".to_string());
+        unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(value.0.cast())) };
+        result
+    }
 
     fn to_wide_null(s: &str) -> Vec<u16> {
         OsStr::new(s)
@@ -801,6 +939,10 @@ mod stub_service {
         Err("Windows Service installation is only supported on Windows".to_string())
     }
 
+    pub fn install_managed_service() -> Result<ServiceInstallStatus, String> {
+        Err("Managed Windows protection is only supported on Windows".to_string())
+    }
+
     pub fn uninstall_service() -> Result<bool, String> {
         Err("Windows Service uninstallation is only supported on Windows".to_string())
     }
@@ -812,12 +954,14 @@ mod stub_service {
 
 #[cfg(windows)]
 pub use win_service::{
-    install_service, query_service_status, run_as_windows_service, uninstall_service,
+    install_managed_service, install_service, query_service_status, run_as_windows_service,
+    uninstall_service,
 };
 
 #[cfg(not(windows))]
 pub use stub_service::{
-    install_service, query_service_status, run_as_windows_service, uninstall_service,
+    install_managed_service, install_service, query_service_status, run_as_windows_service,
+    uninstall_service,
 };
 
 #[cfg(all(test, windows))]
@@ -835,6 +979,30 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static SVC_TEST_PIPE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    #[test]
+    fn managed_service_install_requires_complete_non_reparse_program_files_bundle() {
+        let temp = tempfile::tempdir().unwrap();
+        let program_files = temp.path().join("Program Files");
+        let bundle = program_files.join("BettBoxAI").join("claudeguard");
+        std::fs::create_dir_all(bundle.join("resources")).unwrap();
+        let daemon = bundle.join("claudeguard-daemon.exe");
+        std::fs::write(&daemon, b"fixture").unwrap();
+        std::fs::write(bundle.join("BettBoxAIGuardedCore.exe"), b"fixture").unwrap();
+        for resource in ["ASN.mmdb", "BundleMRS.7z", "geoip.metadb", "GeoSite.dat"] {
+            std::fs::write(bundle.join("resources").join(resource), b"fixture").unwrap();
+        }
+        let program_files = std::fs::canonicalize(program_files).unwrap();
+        assert!(validate_managed_service_install_path(&daemon, &[program_files.clone()]).is_ok());
+
+        std::fs::remove_file(bundle.join("resources").join("GeoSite.dat")).unwrap();
+        assert!(validate_managed_service_install_path(&daemon, &[program_files]).is_err());
+
+        let elsewhere = temp.path().join("Downloads").join("claudeguard-daemon.exe");
+        std::fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+        std::fs::write(&elsewhere, b"fixture").unwrap();
+        assert!(validate_managed_service_install_path(&elsewhere, &[]).is_err());
+    }
 
     fn test_pipe() -> String {
         let n = SVC_TEST_PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -921,7 +1089,10 @@ mod tests {
         assert!(matches!(held, Err(ref message) if message.contains("Startup held")));
         assert!(store.path().exists());
         assert_eq!(exec.state.lock().unwrap().firewall_rules.len(), 1);
-        assert_eq!(exec.state.lock().unwrap().calls, vec!["list_startup_firewall_rules"]);
+        assert_eq!(
+            exec.state.lock().unwrap().calls,
+            vec!["list_startup_firewall_rules"]
+        );
 
         // Only an explicit recovery action may remove the residue.
         assert!(crate::journal::heal_offline(&store, &*exec).ok);
@@ -973,13 +1144,13 @@ mod tests {
         let held = DaemonRuntime::start(cfg.clone(), driver.clone(), runner.clone(), exec.clone());
         assert!(matches!(held, Err(ref message) if message.contains("Startup held")));
         assert!(store.path().exists());
-        assert_eq!(&exec.state.lock().unwrap().calls[calls_before..], &["list_startup_firewall_rules"]);
+        assert_eq!(
+            &exec.state.lock().unwrap().calls[calls_before..],
+            &["list_startup_firewall_rules"]
+        );
         assert!(crate::journal::heal_offline(&store, &*exec).ok);
         let runtime2 = DaemonRuntime::start(cfg, driver, runner, exec.clone()).unwrap();
-        assert_eq!(
-            runtime2.heal_report().status,
-            HealStatus::Clean
-        );
+        assert_eq!(runtime2.heal_report().status, HealStatus::Clean);
         assert!(!store.path().exists());
         assert!(exec.state.lock().unwrap().firewall_rules.is_empty());
 

@@ -3,6 +3,7 @@ function Invoke-BettBoxLabProcess {
     param(
         [Parameter(Mandatory)][string]$FilePath,
         [string[]]$ArgumentList = @(),
+        [AllowEmptyString()][string]$InputText,
         [ValidateRange(1, 300000)][int]$TimeoutMilliseconds = 30000,
         [string]$OutputFile,
         [string]$ErrorFile
@@ -18,6 +19,8 @@ function Invoke-BettBoxLabProcess {
     $info.CreateNoWindow = $true
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
+    $hasInput = $PSBoundParameters.ContainsKey('InputText')
+    $info.RedirectStandardInput = $hasInput
     $info.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
     $info.StandardErrorEncoding = [Text.UTF8Encoding]::new($false)
     $process = New-Object Diagnostics.Process
@@ -26,6 +29,13 @@ function Invoke-BettBoxLabProcess {
         if (-not $process.Start()) { throw 'Could not start lab executable' }
         $stdout = $process.StandardOutput.ReadToEndAsync()
         $stderr = $process.StandardError.ReadToEndAsync()
+        if ($hasInput) {
+            if ([Text.Encoding]::UTF8.GetByteCount($InputText) -gt 262144) { $process.Kill(); throw 'Lab input exceeds the allowed size' }
+            $inputBytes = [Text.Encoding]::UTF8.GetBytes($InputText)
+            $process.StandardInput.BaseStream.Write($inputBytes, 0, $inputBytes.Length)
+            $process.StandardInput.BaseStream.Flush()
+            $process.StandardInput.Close()
+        }
         if (-not $process.WaitForExit($TimeoutMilliseconds)) {
             $process.Kill()
             $process.WaitForExit()
