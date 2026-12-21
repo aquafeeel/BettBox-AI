@@ -200,6 +200,10 @@ try {
 
 本轮安装包位于 `build/BettBox-AI-LabInstaller-70f50ac`，SHA256 为 `e4c2ae4291e78da9fe61eb39c636be0d1e66b6fa9770b2b55b1f4a959e314e57`。普通核心和辅助资源沿用已校验组合，界面、受管核心与后端重新构建。两项既有协议发布阻塞保持未完成。
 
+13:44 至 14:18 UTC，通过 Hyper-V 的 `Move-VMStorage` 把两台来宾的虚拟硬盘、检查点、配置和智能分页位置迁到 `F:\VirtualMachines\BettBox-AI-LabStorage`。保护来宾的十个检查点和接收端的一个检查点 ID 均保持一致，迁移后两机正常运行，当前活动 VHD 的完整父链均位于对应的 F 盘目录。迁移记录保存在仓库外的 `managed-lab-storage-migration-20261221.json`。没有删除检查点，没有注销或重启宿主机。D 盘恢复约 71 GiB 可用空间。
+
+另外归档本项目两组旧编译缓存，总计 5,083,968,941 字节，逐文件 SHA256 核对后释放源缓存。归档保存在实验根目录的 `build/preserved-native-cache-20261221` 和 `build/preserved-static-cache-20261221`，没有移动用户代理配置或凭据。
+
 ### 2026-12-21 协议及进程实测
 
 `Invoke-ManagedProtocolAcceptance.ps1` 以一次成功且最终保持阻断的服务验收结果为前提，核对已安装后端提交及逐文件 SHA256。运行前保存并核验保护来宾检查点。新增地址限于 `fd00:be77:b0a1::/64`，临时 DNS 只指向私有接收器。结束时恢复 DNS、移除本轮新增 IPv6 地址、停止本轮进程并移除本轮入站规则。服务和 WFP 保持阻断。
