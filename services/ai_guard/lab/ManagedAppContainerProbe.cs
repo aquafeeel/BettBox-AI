@@ -29,11 +29,13 @@ internal static class ManagedAppContainerProbe
             if (args.Length != 3 || !Regex.IsMatch(args[1], "^[0-9]{8}T[0-9]{6}Z$") ||
                 !Regex.IsMatch(args[2], "^[a-z][a-z0-9-]{0,55}$"))
                 throw new ArgumentException("Expected a fixed operation, run ID and label");
-            Name = "BettBoxAI.Lab." + args[1];
+            bool serviceProfile = args[0].StartsWith("service-", StringComparison.Ordinal);
+            string operation = serviceProfile ? args[0].Substring(8) : args[0];
+            Name = serviceProfile ? "BettBoxAI.Guarded.v1" : "BettBoxAI.Lab." + args[1];
             Root = @"C:\BettBox-AI-Acceptance\Protocol\" + args[1];
             string binaryRoot = @"C:\BettBox-AI-Acceptance\AppContainer\" + args[1];
             Executable = Path.Combine(binaryRoot, "Probe.exe");
-            if (args[0] == "prepare")
+            if (operation == "prepare")
             {
                 if (!File.Exists(Executable) || File.Exists(Path.Combine(Root, "appcontainer.owned")))
                     throw new InvalidOperationException("Unexpected experiment input or existing ownership marker");
@@ -62,9 +64,9 @@ internal static class ManagedAppContainerProbe
             if (!File.Exists(Path.Combine(Root, "appcontainer.owned")) ||
                 File.ReadAllText(Path.Combine(Root, "appcontainer.owned")) != Name)
                 throw new InvalidOperationException("The current run does not own this profile");
-            if (args[0] == "loopback-enable" || args[0] == "cleanup")
+            if (operation == "loopback-enable" || operation == "cleanup")
             {
-                bool enable = args[0] == "loopback-enable";
+                bool enable = operation == "loopback-enable";
                 int code = Loopback(enable);
                 if (code != 0) throw new InvalidOperationException("Loopback configuration exit=" + code);
                 if (!enable)
@@ -80,16 +82,16 @@ internal static class ManagedAppContainerProbe
                 }
                 return 0;
             }
-            bool nodeOperation = Regex.IsMatch(args[0], "^node-(tcp4|proxy|system-dns|child-proxy)$");
-            if (!nodeOperation && !Regex.IsMatch(args[0], "^(tcp[46]|udp[46]|system-dns|local-tcp|local-udp|proxy|child-same|child-other|child-proxy|control-probe)$"))
+            bool nodeOperation = Regex.IsMatch(operation, "^node-(tcp4|proxy|system-dns|child-proxy)$");
+            if (!nodeOperation && !Regex.IsMatch(operation, "^(tcp[46]|udp[46]|system-dns|local-tcp|local-udp|proxy|child-same|child-other|child-proxy|control-probe)$"))
                 throw new ArgumentException("Unknown fixed network operation");
             Check(DeriveAppContainerSidFromAppContainerName(Name, out sid));
             if (nodeOperation)
             {
                 Executable = Path.Combine(binaryRoot, "node.exe");
-                return Launch(sid, "\"" + Path.Combine(binaryRoot, "ManagedNodeAppContainerProbe.cjs") + "\" " + args[0].Substring(5) + " " + args[1] + " " + args[2], args[2], args[0].Substring(5) + "|" + args[1] + "|" + args[2]);
+                return Launch(sid, "\"" + Path.Combine(binaryRoot, "ManagedNodeAppContainerProbe.cjs") + "\" " + operation.Substring(5) + " " + args[1] + " " + args[2], args[2], operation.Substring(5) + "|" + args[1] + "|" + args[2]);
             }
-            return Launch(sid, args[0] + " " + args[1] + " " + args[2], args[2]);
+            return Launch(sid, operation + " " + args[1] + " " + args[2], args[2]);
         }
         catch (Exception error)
         {
