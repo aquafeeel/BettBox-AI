@@ -188,6 +188,10 @@ try {
 
 11:55 至 12:00 UTC，`e919258` 的全新 Windows Release 界面及受管后端通过扩展的 40 项检查，包括 TCP/UDP 监听冲突后保持阻断的六项新增检查。证据目录为 `acceptance/managed-20261221T115521Z`，`receiver_evidence_verified=true`，最终 `held` 且 `blocked_verified=true`。安装包位于宿主机仓库外的 `build/BettBox-AI-LabInstaller-e919258`，SHA256 为 `1e49a148da5ba3b06c90f044805d4aeb113a711b1b94f55fb0b99fa9a807b64a`。界面、受管核心、CLI 和后台重新构建，普通代理核心与辅助文件复用此前校验组合。这是实验包，不能安装到日常使用的宿主机。
 
+12:49 至 12:54 UTC，`2ecfa3e616a3a9768afdc8739eb945ff2fb39201` 的干净 Release 实验包通过 45 项检查，接收端及清理核验通过，最终保持已核验阻断。它包含 `e40c1d5` 的故障清空旧核心修复，并增加两类节点故障中的 CONNECT 请求与实例创建时间核验。住宅故障前后核心 PID 为 `1160` 与 `1728`，机场故障前后为 `1728` 与 `8832`，创建时间均不同，阻断阶段旧核心不存在。本轮被阻断的请求没有在恢复后出现在接收器日志中。
+
+证据目录为 `acceptance/managed-20261221T124922Z`，安装包位于 `build/BettBox-AI-LabInstaller-2ecfa3e`，SHA256 为 `b46ef3828fa713d8472c7dd00e36d58516c45d5c9a0cea845c896591ba281ae7`。保护来宾当前状态在恢复干净基线前保存为 `Managed-Before-20261221T124922Z`。界面、受管后端和核心重新构建，普通代理核心及辅助资源复用此前校验组合。仍未使用真实账号，协议验收的两项发布阻塞没有因此消除。
+
 ### 2026-12-21 协议及进程实测
 
 `Invoke-ManagedProtocolAcceptance.ps1` 以一次成功且最终保持阻断的服务验收结果为前提，核对已安装后端提交及逐文件 SHA256。运行前保存并核验保护来宾检查点。新增地址限于 `fd00:be77:b0a1::/64`，临时 DNS 只指向私有接收器。结束时恢复 DNS、移除本轮新增 IPv6 地址、停止本轮进程并移除本轮入站规则。服务和 WFP 保持阻断。
