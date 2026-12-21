@@ -104,6 +104,13 @@ pub fn format_service_binary_path(exe_path: &Path) -> Result<String, String> {
     sanitize_service_exe_str(raw)
 }
 
+#[cfg(windows)]
+fn managed_service_dependency_multisz() -> Vec<u16> {
+    let mut dependencies: Vec<u16> = "BFE".encode_utf16().collect();
+    dependencies.extend([0, 0]);
+    dependencies
+}
+
 /// Validates the immutable install location used by the UI's guarded-service
 /// installer. This intentionally rejects portable/AppData installs because a
 /// LocalSystem service must never execute binaries writable by a standard user.
@@ -426,7 +433,7 @@ mod win_service {
     use std::sync::{Mutex, OnceLock};
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
-        ERROR_FAILED_SERVICE_CONTROLLER_CONNECT, ERROR_SERVICE_DOES_NOT_EXIST,
+        BOOL, ERROR_FAILED_SERVICE_CONTROLLER_CONNECT, ERROR_SERVICE_DOES_NOT_EXIST,
         ERROR_SERVICE_EXISTS, ERROR_SERVICE_SPECIFIC_ERROR, NO_ERROR,
     };
     use windows::Win32::System::Services::{
@@ -436,12 +443,14 @@ mod win_service {
         StartServiceW, SC_ACTION, SC_ACTION_RESTART, SC_HANDLE, SC_MANAGER_ALL_ACCESS,
         SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_ACCEPT_POWEREVENT,
         SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START,
-        SERVICE_CONFIG_DESCRIPTION, SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONTROL_INTERROGATE,
+        SERVICE_CONFIG_DESCRIPTION, SERVICE_CONFIG_FAILURE_ACTIONS,
+        SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, SERVICE_CONTROL_INTERROGATE,
         SERVICE_CONTROL_POWEREVENT, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
-        SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW, SERVICE_QUERY_STATUS,
-        SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE,
-        SERVICE_STATUS_HANDLE, SERVICE_STATUS_PROCESS, SERVICE_STOPPED, SERVICE_STOP_PENDING,
-        SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
+        SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW,
+        SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING,
+        SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE,
+        SERVICE_STATUS_PROCESS, SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW,
+        SERVICE_WIN32_OWN_PROCESS,
     };
 
     /// Registers the managed guard only when the complete application bundle
@@ -738,6 +747,7 @@ mod win_service {
         let svc_name_w = to_wide_null(SERVICE_NAME);
         let display_w = to_wide_null(SERVICE_DISPLAY_NAME);
         let binary_w = to_wide_null(&binary_cmd);
+        let dependencies = managed_service_dependency_multisz();
 
         let scm = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS) }
             .map_err(|e| format!("OpenSCManagerW failed (admin required): {e}"))?;
@@ -755,7 +765,7 @@ mod win_service {
                 PCWSTR(binary_w.as_ptr()),
                 PCWSTR::null(),
                 None,
-                PCWSTR::null(),
+                PCWSTR(dependencies.as_ptr()),
                 PCWSTR::null(), // LocalSystem
                 PCWSTR::null(),
             )
@@ -776,7 +786,7 @@ mod win_service {
                         PCWSTR(binary_w.as_ptr()),
                         PCWSTR::null(),
                         None,
-                        PCWSTR::null(),
+                        PCWSTR(dependencies.as_ptr()),
                         PCWSTR::null(),
                         PCWSTR::null(),
                         PCWSTR(display_w.as_ptr()),
@@ -822,12 +832,25 @@ mod win_service {
             lpsaActions: actions.as_mut_ptr(),
         };
         unsafe {
-            let _ = ChangeServiceConfig2W(
+            ChangeServiceConfig2W(
                 service.0,
                 SERVICE_CONFIG_FAILURE_ACTIONS,
                 Some((&failure_actions as *const SERVICE_FAILURE_ACTIONSW).cast()),
-            );
+            )
         }
+        .map_err(|e| format!("ChangeServiceConfig2W failure actions failed: {e}"))?;
+
+        let failure_actions_flag = SERVICE_FAILURE_ACTIONS_FLAG {
+            fFailureActionsOnNonCrashFailures: BOOL(1),
+        };
+        unsafe {
+            ChangeServiceConfig2W(
+                service.0,
+                SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
+                Some((&failure_actions_flag as *const SERVICE_FAILURE_ACTIONS_FLAG).cast()),
+            )
+        }
+        .map_err(|e| format!("ChangeServiceConfig2W failure actions flag failed: {e}"))?;
 
         let mut started = false;
         if start_now {
@@ -985,6 +1008,14 @@ mod tests {
     static SVC_TEST_PIPE_SEQ: AtomicU64 = AtomicU64::new(1);
 
     #[test]
+    fn managed_service_starts_after_base_filtering_engine() {
+        assert_eq!(
+            managed_service_dependency_multisz(),
+            "BFE\0\0".encode_utf16().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn managed_service_install_requires_complete_non_reparse_program_files_bundle() {
         let temp = tempfile::tempdir().unwrap();
         let program_files = temp.path().join("Program Files");
@@ -998,15 +1029,24 @@ mod tests {
         }
         assert!(validate_managed_service_install_path(&daemon, &[program_files.clone()]).is_ok());
         let canonical_program_files = std::fs::canonicalize(&program_files).unwrap();
-        assert!(validate_managed_service_install_path(&daemon, &[canonical_program_files.clone()]).is_ok());
+        assert!(
+            validate_managed_service_install_path(&daemon, &[canonical_program_files.clone()])
+                .is_ok()
+        );
         let linked_program_files = temp.path().join("Program Files Alias");
         if std::os::windows::fs::symlink_dir(&program_files, &linked_program_files).is_ok() {
             let daemon_through_link = linked_program_files
                 .join("BettBoxAI")
                 .join("claudeguard")
                 .join("claudeguard-daemon.exe");
-            assert!(validate_managed_service_install_path(&daemon_through_link, &[program_files.clone()]).is_err());
-            assert!(validate_managed_service_install_path(&daemon, &[linked_program_files]).is_err());
+            assert!(validate_managed_service_install_path(
+                &daemon_through_link,
+                &[program_files.clone()]
+            )
+            .is_err());
+            assert!(
+                validate_managed_service_install_path(&daemon, &[linked_program_files]).is_err()
+            );
         }
 
         std::fs::remove_file(bundle.join("resources").join("GeoSite.dat")).unwrap();
