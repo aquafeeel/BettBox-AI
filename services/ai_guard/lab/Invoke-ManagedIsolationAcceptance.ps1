@@ -288,6 +288,21 @@ function Invoke-BettBoxManagedIsolationAcceptance {
                 [pscustomobject]@{pid = [long]$rows[0].ProcessId; created = $rows[0].CreationDate.ToUniversalTime().ToString('o')}
             }
         }
+        function Wait-IsolationRecovery([string]$Fault,$BeforeStatus,$BeforeCore) {
+            $until = [DateTime]::UtcNow.AddSeconds(150)
+            do {
+                try {
+                    $status = Get-IsolationServiceStatus
+                    $core = Get-IsolationCoreIdentity
+                    if (Test-BettBoxManagedRecoveryIdentity -Fault $Fault -BeforeStatus $BeforeStatus -BeforeCore $BeforeCore -Status $status -Core $core) {
+                        $policy = Read-IsolationServicePolicy $false
+                        return [pscustomobject]@{status=$status;core=$core;policy=$policy;previous_status=$BeforeStatus;previous_core=$BeforeCore;fresh_identity_verified=$true}
+                    }
+                } catch { if ([DateTime]::UtcNow -ge $until) { throw } }
+                Start-Sleep -Milliseconds 500
+            } while ([DateTime]::UtcNow -lt $until)
+            throw "Actual service recovery did not confirm a fresh core and probe $Fault"
+        }
         $modes = @('tcp4', 'tcp6', 'udp4', 'udp6', 'system-dns', 'local-tcp', 'local-udp', 'child-other', 'proxy', 'child-proxy', 'control-probe', 'node-tcp4', 'node-proxy', 'node-system-dns', 'node-child-proxy')
         foreach ($mode in @('tcp4', 'tcp6', 'udp4', 'udp6', 'system-dns', 'local-tcp', 'local-udp', 'child-other', 'control-probe', 'node-tcp4', 'node-system-dns')) { Invoke-ServiceIsolationCheck $mode "ordinary-$mode" $false $true }
         $result.initial_policy = Read-IsolationServicePolicy $true
@@ -323,6 +338,8 @@ function Invoke-BettBoxManagedIsolationAcceptance {
             foreach ($mode in 'proxy', 'child-proxy', 'node-proxy', 'node-child-proxy') { Invoke-ServiceIsolationCheck $mode "$node-restored-$mode" $true $true }
         }
         foreach ($fault in 'core-crash', 'service-crash') {
+            $beforeCrashStatus = Get-IsolationServiceStatus
+            $beforeCrashCore = Get-IsolationCoreIdentity
             $result[$fault] = Invoke-Command -Session $pro -ArgumentList $fault -ScriptBlock {
                 param($fault)
                 if ($fault -ceq 'core-crash') {
@@ -341,8 +358,7 @@ function Invoke-BettBoxManagedIsolationAcceptance {
             Invoke-ServiceIsolationCheck tcp4 "$fault-direct" $true $false
             Invoke-ServiceIsolationCheck child-other "$fault-child" $true $false
             Invoke-ServiceIsolationCheck tcp4 "$fault-ordinary" $false $true
-            $result[($fault + '_restored')] = Wait-IsolationServicePhase active
-            $null = Read-IsolationServicePolicy $false
+            $result[($fault + '_restored')] = Wait-IsolationRecovery $fault $beforeCrashStatus $beforeCrashCore
             Invoke-ServiceIsolationCheck child-proxy "$fault-restored" $true $true
         }
         $result.before_reboot_hold = Set-IsolationServicePhase held

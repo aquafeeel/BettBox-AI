@@ -8,6 +8,35 @@ function Read-BettBoxManagedLabJson {
     [IO.File]::ReadAllText($file.FullName, $utf8) | ConvertFrom-Json -ErrorAction Stop
 }
 
+function Test-BettBoxManagedRecoveryIdentity {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][ValidateSet('core-crash','service-crash')][string]$Fault,
+        [Parameter(Mandatory)]$BeforeStatus,
+        [Parameter(Mandatory)]$BeforeCore,
+        [Parameter(Mandatory)]$Status,
+        [AllowNull()]$Core
+    )
+    $state = $Status.state
+    $before = $BeforeStatus.state
+    if (-not $Status.daemon_online -or -not $before.service_boot_id -or -not $state.service_boot_id -or
+        $state.phase -cne 'active' -or -not $state.core_verified -or $state.blocked_verified -or
+        $state.proxy_port -ne 17890 -or $state.generation -lt 1 -or $state.generation -ne $before.generation -or
+        -not $before.expected_ip -or $state.expected_ip -cne $before.expected_ip -or $state.observed_ip -cne $state.expected_ip -or
+        $null -eq $Core -or $Core.pid -lt 1 -or $BeforeCore.pid -lt 1 -or $null -eq $state.checked_at -or
+        [long]$state.checked_at -le [long]$before.checked_at) { return $false }
+    $sameBoot = $state.service_boot_id -ceq $before.service_boot_id
+    if (($Fault -ceq 'core-crash' -and -not $sameBoot) -or ($Fault -ceq 'service-crash' -and $sameBoot)) { return $false }
+    $oldTime = [DateTimeOffset]::MinValue
+    $newTime = [DateTimeOffset]::MinValue
+    $culture = [Globalization.CultureInfo]::InvariantCulture
+    $style = [Globalization.DateTimeStyles]::None
+    if (-not [DateTimeOffset]::TryParse([string]$BeforeCore.created,$culture,$style,[ref]$oldTime) -or
+        -not [DateTimeOffset]::TryParse([string]$Core.created,$culture,$style,[ref]$newTime) -or
+        $newTime -le $oldTime -or [long]$state.checked_at -lt $newTime.ToUnixTimeSeconds()) { return $false }
+    return $true
+}
+
 function Wait-BettBoxManagedLabSession {
     [CmdletBinding()]
     param(
