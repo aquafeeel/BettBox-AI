@@ -14,7 +14,8 @@ function Invoke-BettBoxManagedUserLaunchAcceptance {
         [Parameter(Mandatory)][string]$ExpectedNodeSha256,
         [Parameter(Mandatory)][pscredential]$ProCredential,
         [Parameter(Mandatory)][pscredential]$RcvCredential,
-        [Parameter(Mandatory)][string]$EvidenceDirectory
+        [Parameter(Mandatory)][string]$EvidenceDirectory,
+        [switch]$UseAdministratorBroker
     )
     $ErrorActionPreference = 'Stop'
     if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'The fixed offline lab requires administrator PowerShell' }
@@ -43,6 +44,8 @@ function Invoke-BettBoxManagedUserLaunchAcceptance {
     $prepared = @{}
     $checks = [Collections.Generic.List[object]]::new()
     $result = [ordered]@{schema = 1; run = $run; source_commit = $ExpectedSourceCommit; success = $false; production_ready = $false; real_accounts_used = $false; launcher = 'installed-product'; session_scope = 'credentialed-process-from-PowerShell-Direct'; input_hashes = @{native = $ExpectedNativeSha256; receiver = $ExpectedReceiverSha256; node = $ExpectedNodeSha256; node_script = $nodeScriptHash; receiver_core = $coreHash}}
+    $result.configuration_transport = if ($UseAdministratorBroker) { 'already-elevated-installed-broker' } else { 'direct-serial-protocol' }
+    $result.uac_prompt_tested = $false
     try {
         $locked = $mutex.WaitOne(0)
         if (-not $locked) { throw 'Another managed lab run is active' }
@@ -68,13 +71,14 @@ function Invoke-BettBoxManagedUserLaunchAcceptance {
                 Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned -Force
             }
         }
-        foreach ($name in 'Invoke-LabProcess.ps1', 'Invoke-LabUserProcess.ps1', 'ManagedUserDesktop.cs', 'Managed-LabHelpers.ps1') { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination ('C:\BettBox-AI-Acceptance\Tools\' + $name) -ToSession $pro -Force }
+        foreach ($name in 'Invoke-LabProcess.ps1', 'Invoke-LabUserProcess.ps1', 'ManagedUserDesktop.cs', 'Managed-LabHelpers.ps1', 'Managed-UserLaunchHelpers.ps1') { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination ('C:\BettBox-AI-Acceptance\Tools\' + $name) -ToSession $pro -Force }
         foreach ($name in 'Invoke-LabCore.ps1', 'managed-receiver.ps1') { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination ('C:\BettBox-AI-Lab\Tools\' + $name) -ToSession $rcv -Force }
         $result.initial_status = Invoke-Command -Session $pro -ArgumentList $ExpectedSourceCommit, $bundle.Manifest.sha256 -ScriptBlock {
             param($commit, $hashes)
             . 'C:\BettBox-AI-Acceptance\Tools\Invoke-LabProcess.ps1'
             . 'C:\BettBox-AI-Acceptance\Tools\Invoke-LabUserProcess.ps1'
             . 'C:\BettBox-AI-Acceptance\Tools\Managed-LabHelpers.ps1'
+            . 'C:\BettBox-AI-Acceptance\Tools\Managed-UserLaunchHelpers.ps1'
             $global:UserLaunchCli = 'C:\Program Files\BettBox-AI Lab Acceptance\claudeguard\claudeguard-cli.exe'
             $backend = Split-Path -Parent $global:UserLaunchCli
             $m = [IO.File]::ReadAllText("$backend\build-info.json") | ConvertFrom-Json
@@ -180,8 +184,8 @@ function Invoke-BettBoxManagedUserLaunchAcceptance {
             if (-not (Test-Path -LiteralPath "$global:UserLaunchReceiverRoot\receiver.ready") -or -not (Get-NetTCPConnection -LocalPort 18765 -State Listen -ErrorAction SilentlyContinue)) { throw 'The ordinary-user receiver did not become ready' }
         }
         function Set-UserLaunchServicePhase([ValidateSet('active', 'held')][string]$Phase) {
-            Invoke-Command -Session $pro -ArgumentList $Phase, $candidate -ScriptBlock {
-                param($phase, $candidate)
+            Invoke-Command -Session $pro -ArgumentList $Phase, $candidate, ([bool]$UseAdministratorBroker) -ScriptBlock {
+                param($phase, $candidate, $useAdministratorBroker)
                 if ($phase -ceq 'held') {
                     if ($global:UserLaunchRequestId) {
                         $p = Invoke-BettBoxLabProcess -FilePath $global:UserLaunchCli -ArgumentList '--managed-request' -InputText (@{op = 'guarded_cancel'; request_id = $global:UserLaunchRequestId} | ConvertTo-Json -Compress) -TimeoutMilliseconds 30000
@@ -190,15 +194,11 @@ function Invoke-BettBoxManagedUserLaunchAcceptance {
                 } else {
                     $request = New-BettBoxManagedLabRequest -Candidate $candidate -Programs @('C:\BettBox-AI-Acceptance\Tools\ManagedConnectionProbe.exe', 'C:\BettBox-AI-Acceptance\Tools\ManagedProtectedProbe.exe')
                     $global:UserLaunchRequestId = $request.id
-                    $p = Invoke-BettBoxLabProcess -FilePath $global:UserLaunchCli -ArgumentList '--managed-request' -InputText (@{op = 'guarded_begin'; request = $request} | ConvertTo-Json -Compress -Depth 15) -TimeoutMilliseconds 30000
-                    if ($p.ExitCode -ne 0) { throw ('Product begin failed ' + $p.Stdout) }
-                    $begin = Assert-BettBoxManagedLabReceipt -Response ($p.Stdout | ConvertFrom-Json) -Request $request -Phase blocked
-                    $p = Invoke-BettBoxLabProcess -FilePath $global:UserLaunchCli -ArgumentList '--managed-request' -InputText (@{op = 'guarded_apply'; receipt = $begin} | ConvertTo-Json -Compress -Depth 15) -TimeoutMilliseconds 30000
-                    if ($p.ExitCode -ne 0) { throw ('Product apply failed ' + $p.Stdout) }
-                    $applied = Assert-BettBoxManagedLabReceipt -Response ($p.Stdout | ConvertFrom-Json) -Request $request -Phase applied -BootId $begin.service_boot_id -Generation $begin.generation
-                    $p = Invoke-BettBoxLabProcess -FilePath $global:UserLaunchCli -ArgumentList '--managed-request' -InputText (@{op = 'guarded_commit'; receipt = $applied} | ConvertTo-Json -Compress -Depth 15) -TimeoutMilliseconds 30000
-                    if ($p.ExitCode -ne 0) { throw ('Product commit failed ' + $p.Stdout) }
-                    $null = Assert-BettBoxManagedLabReceipt -Response ($p.Stdout | ConvertFrom-Json) -Request $request -Phase committed -BootId $begin.service_boot_id -Generation $begin.generation
+                    $call = {
+                        param($argument, $body, $timeout)
+                        Invoke-BettBoxLabProcess -FilePath $global:UserLaunchCli -ArgumentList $argument -InputText ($body | ConvertTo-Json -Compress -Depth 15) -TimeoutMilliseconds $timeout
+                    }
+                    $null = Invoke-BettBoxManagedUserConfiguration -Request $request -Call $call -UseAdministratorBroker:$useAdministratorBroker
                 }
                 $p = Invoke-BettBoxLabProcess -FilePath $global:UserLaunchCli -ArgumentList '--managed-status' -TimeoutMilliseconds 12000
                 $s = $p.Stdout | ConvertFrom-Json

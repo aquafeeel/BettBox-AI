@@ -1,3 +1,29 @@
+function Invoke-BettBoxManagedUserConfiguration {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$Request,
+        [Parameter(Mandatory)][scriptblock]$Call,
+        [switch]$UseAdministratorBroker
+    )
+    function Read-ConfigurationResponse($Process) {
+        if ($Process.ExitCode -ne 0 -or [Text.Encoding]::UTF8.GetByteCount([string]$Process.Stdout) -gt 262144) {
+            throw 'The installed configuration entry point did not complete successfully'
+        }
+        return ($Process.Stdout | ConvertFrom-Json -ErrorAction Stop)
+    }
+    $beginRequest = @{op = 'guarded_begin'; request = $Request}
+    if ($UseAdministratorBroker) {
+        $process = & $Call '--managed-configure' $beginRequest 105000
+        return Assert-BettBoxManagedLabReceipt -Response (Read-ConfigurationResponse $process) -Request $Request -Phase committed
+    }
+    $process = & $Call '--managed-request' $beginRequest 30000
+    $blocked = Assert-BettBoxManagedLabReceipt -Response (Read-ConfigurationResponse $process) -Request $Request -Phase blocked
+    $process = & $Call '--managed-request' @{op = 'guarded_apply'; receipt = $blocked} 30000
+    $applied = Assert-BettBoxManagedLabReceipt -Response (Read-ConfigurationResponse $process) -Request $Request -Phase applied -BootId $blocked.service_boot_id -Generation $blocked.generation
+    $process = & $Call '--managed-request' @{op = 'guarded_commit'; receipt = $applied} 30000
+    return Assert-BettBoxManagedLabReceipt -Response (Read-ConfigurationResponse $process) -Request $Request -Phase committed -BootId $blocked.service_boot_id -Generation $blocked.generation
+}
+
 function Assert-BettBoxManagedUserLaunchReceipt {
     [CmdletBinding()]
     param(
