@@ -46,6 +46,6 @@ function Invoke-BettBoxLabProcess {
         $errors = $stderr.GetAwaiter().GetResult()
         if ($OutputFile) { [IO.File]::WriteAllText($OutputFile, $text, [Text.UTF8Encoding]::new($true)) }
         if ($ErrorFile) { [IO.File]::WriteAllText($ErrorFile, $errors, [Text.UTF8Encoding]::new($true)) }
-        [pscustomobject]@{ ExitCode = $code; Stdout = $text; Stderr = $errors }
+        [pscustomobject]@{ ExitCode = $code; ProcessId = $process.Id; Stdout = $text; Stderr = $errors }
     } finally { $process.Dispose() }
 }

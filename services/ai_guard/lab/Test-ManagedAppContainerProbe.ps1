@@ -35,6 +35,12 @@ $runner=[IO.File]::ReadAllText($runnerPath)
 Assert-BettBoxAppContainerProbe ($runner.Contains('$marker.appcontainer_sid -cne $result.package_sid') -and $runner.Contains('$result.package_sid=')) 'Contained parent and child tokens must match the SID created for this exact run'
 $policy=[IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\crates\cg-platform\examples\appcontainer_policy_lab.rs'))
 Assert-BettBoxAppContainerProbe ($policy.Contains('AppContainerControl') -and $runner.Contains('SetAccessRuleProtection($true,$false)') -and $native.Contains('control-probe')) 'Policy control files must be outside the AppContainer write grant and tested for denied writes'
+Assert-BettBoxAppContainerProbe ($policy.Contains('FWPM_FILTER_FLAG_PERSISTENT') -and $policy.Contains('FWPM_PROVIDER_FLAG_PERSISTENT') -and $policy.Contains('FWPM_SUBLAYER_FLAG_PERSISTENT') -and $policy.Contains('BettBoxAIGuardService')) 'Explicit persistent experiments must persist the filters and their containers with an auto-start lab service identity'
+Assert-BettBoxAppContainerProbe ($policy.Contains('FWPM_FILTER_FLAG_DISABLED.0') -and $policy.Contains('Lab provider persistence or service readback mismatch') -and $policy.Contains('Lab sublayer persistence or ownership readback mismatch')) 'Persistent readback must reject disabled rules and mismatched container ownership'
+Assert-BettBoxAppContainerProbe ($runner.Contains('$PersistentPolicy') -and $runner.Contains('persistent-read-') -and $runner.Contains('controller_exited_verified')) 'A separate process must read policy after the writer exits'
+Assert-BettBoxAppContainerProbe ($policy.Contains('fn cleanup(') -and $policy.Contains('Delete owned lab provider') -and $runner.Contains('persistent-cleanup')) 'Cleanup must remove only exact validated run policy before deleting its profile'
+Assert-BettBoxAppContainerProbe ($runner.Contains('persistent-pause-active') -and $runner.Contains('uncommitted_release=$true') -and $policy.Contains('The finite uncommitted lab transaction expired')) 'The finite crash test must interrupt an uncommitted release and retain the prior hold'
+Assert-BettBoxAppContainerProbe ($runner.Contains('$RestartProtectedGuest') -and $runner.Contains('read_before_write=$true') -and $runner.Contains('local-pre-reboot.jsonl')) 'The optional guest reboot must read persisted protection before writing policy and preserve earlier receiver evidence'
 $tokens=$null
 $errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile($runnerPath,[ref]$tokens,[ref]$errors)
@@ -44,6 +50,12 @@ function Get-VM {$script:unexpected++;throw 'Import must be passive'}
 function New-PSSession {$script:unexpected++;throw 'Import must be passive'}
 try{. $runnerPath}finally{Remove-Item Function:\Get-VM;Remove-Item Function:\New-PSSession}
 Assert-BettBoxAppContainerProbe ($script:unexpected -eq 0 -and $null -ne (Get-Command Invoke-BettBoxAppContainerAcceptance -CommandType Function)) 'Import must expose the runner without touching Hyper-V'
+$fixtureCredential=[pscredential]::new('UnusedLabTest',(ConvertTo-SecureString 'unused-test-fixture' -AsPlainText -Force))
+$invalidRebootRejected=$false
+try{
+    Invoke-BettBoxAppContainerAcceptance -Fixture unused -Launcher unused -Native unused -Policy unused -Core unused -ExpectedFixtureSha256 unused -ExpectedLauncherSha256 unused -ExpectedNativeSha256 unused -ExpectedPolicySha256 unused -ExpectedCoreSha256 unused -ProCredential $fixtureCredential -RcvCredential $fixtureCredential -EvidenceDirectory unused -RestartProtectedGuest|Out-Null
+}catch{$invalidRebootRejected=$_.Exception.Message -ceq 'Guest reboot verification requires the explicit persistent lab policy'}
+Assert-BettBoxAppContainerProbe $invalidRebootRejected 'A reboot request without persistent policy must stop before any host or guest operations'
 Assert-BettBoxAppContainerProbe ($runner.Contains('Global\BettBoxAIManagedLabAcceptance') -and $runner.Contains('$mutex.ReleaseMutex()')) 'The supplemental run must share the finite lab lock'
 Assert-BettBoxAppContainerProbe ($runner.Contains("'0a66a0bb-375e-4e37-91b3-9161edd29c14'") -and $runner.Contains("'68931a5d-f6e4-45dd-9f2f-0a935815d5e6'") -and $runner.Contains("'Private'")) 'Only the two fixed private guests may be used'
 Assert-BettBoxAppContainerProbe ($runner.Contains('$ExpectedPolicySha256') -and $runner.Contains('$ExpectedCoreSha256') -and $runner.Contains('Experiment binary identity mismatch')) 'All executables must have caller-pinned hashes'

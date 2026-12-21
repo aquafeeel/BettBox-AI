@@ -15,6 +15,8 @@ try {
     $result = Invoke-BettBoxLabProcess -FilePath $shellPath -ArgumentList '-NoProfile', '-NonInteractive', '-Command', $command -OutputFile $stdoutPath -ErrorFile $stderrPath
     if ($result.ExitCode -ne 9) { throw 'Nonzero exit code was lost' }
     $checks++
+    if ($result.ProcessId -le 0 -or $result.ProcessId -eq $PID -or (Get-Process -Id $result.ProcessId -ErrorAction SilentlyContinue)) { throw 'The captured child identity must identify an already exited process' }
+    $checks++
     $stdinText = ([char]20013).ToString() + '-fixture'
     $echoCommand = '[Console]::InputEncoding=[Text.Encoding]::UTF8;[Console]::OutputEncoding=[Text.Encoding]::UTF8;[Console]::Write([Console]::In.ReadToEnd())'
     $echo = Invoke-BettBoxLabProcess -FilePath $shellPath -ArgumentList '-NoProfile', '-NonInteractive', '-Command', $echoCommand -InputText $stdinText

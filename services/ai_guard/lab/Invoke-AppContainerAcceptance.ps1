@@ -17,9 +17,12 @@ function Invoke-BettBoxAppContainerAcceptance {
         [Parameter(Mandatory)][pscredential]$RcvCredential,
         [Parameter(Mandatory)][string]$EvidenceDirectory,
         [string]$NodeBinary,
-        [string]$ExpectedNodeSha256
+        [string]$ExpectedNodeSha256,
+        [switch]$PersistentPolicy,
+        [switch]$RestartProtectedGuest
     )
     $ErrorActionPreference = 'Stop'
+    if($RestartProtectedGuest -and -not $PersistentPolicy){throw 'Guest reboot verification requires the explicit persistent lab policy'}
     if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'The fixed lab requires an administrator PowerShell on the host' }
     $fixtureHash=$ExpectedFixtureSha256
     $launcherHash=$ExpectedLauncherSha256
@@ -38,6 +41,8 @@ function Invoke-BettBoxAppContainerAcceptance {
     $rcv=$null
     $checks=[Collections.Generic.List[object]]::new()
     $result=[ordered]@{run=$run;purpose='Disposable AppContainer and dynamic package-SID policy feasibility only';real_accounts_used=$false;production_protection=$false;fixture_sha256=$fixtureHash;launcher_sha256=$launcherHash;native_sha256=$nativeHash;policy_sha256=$policyHash;core_sha256=$coreHash;success=$false}
+    $result.persistent_lab_policy=[bool]$PersistentPolicy
+    if($PersistentPolicy){$result.purpose='Disposable AppContainer and persistent package-SID policy feasibility only'}
     if(Test-Path -LiteralPath $output){throw 'Evidence directory already exists'}; New-Item -ItemType Directory -Path $output|Out-Null
     try {
         $locked=$mutex.WaitOne(0); if(-not $locked){throw 'Another managed lab run is active'}
@@ -77,6 +82,7 @@ function Invoke-BettBoxAppContainerAcceptance {
                 $global:ExperimentRules=@()
                 $global:ExperimentProcess=$null
                 $global:ExperimentPolicy=$null
+                $global:ExperimentPersistentInstalled=$false
                 $global:ExperimentCores=@{}
                 $global:ExperimentHoldCount=0
                 $global:ExperimentDnsBefore=$null
@@ -205,26 +211,41 @@ function Invoke-BettBoxAppContainerAcceptance {
             $p=Invoke-BettBoxLabProcess -FilePath 'C:\BettBox-AI-Acceptance\Tools\ManagedAppContainerProbe.exe' -ArgumentList loopback-enable,$run,loopback -TimeoutMilliseconds 15000
             if($p.ExitCode -ne 0){throw "Loopback enable failed $($p.Stderr)"};$p
         }
-        Invoke-Command -Session $pro -ArgumentList $run -ScriptBlock {
+        if(-not $PersistentPolicy){Invoke-Command -Session $pro -ArgumentList $run -ScriptBlock {
             param($run)
             $env:BETTBOX_AI_OFFLINE_LAB='1'
             $global:ExperimentPolicy=Start-Process -FilePath 'C:\BettBox-AI-Acceptance\Tools\ManagedAppContainerPolicy.exe' -ArgumentList $run -WindowStyle Hidden -PassThru -RedirectStandardOutput "$global:ExperimentRoot\policy.out" -RedirectStandardError "$global:ExperimentRoot\policy.err"
-        }
+        }}
         function Set-AppContainerLabPolicy([ValidateSet('active','held')][string]$Phase){
-            $state=Invoke-Command -Session $pro -ArgumentList $Phase,$run -ScriptBlock {
-                param($phase,$run)
+            $state=Invoke-Command -Session $pro -ArgumentList $Phase,$run,[bool]$PersistentPolicy -ScriptBlock {
+                param($phase,$run,$persistent)
                 # Start a fresh fixed-chain core while the package is still held.
                 # Holding also discards requests queued by the previous core.
                 if($phase -ceq 'active' -and -not $global:ExperimentCores.ContainsKey('client')){
                     $global:ExperimentCores['client']=Start-BettBoxLabCore -Role client -RunId $run
                 }
-                [IO.File]::WriteAllText("$global:ExperimentControlRoot\policy.request",$phase)
+                if($persistent){
+                    $env:BETTBOX_AI_OFFLINE_LAB='1'
+                    $global:ExperimentPersistentInstalled=$true
+                    $p=Invoke-BettBoxLabProcess -FilePath 'C:\BettBox-AI-Acceptance\Tools\ManagedAppContainerPolicy.exe' -ArgumentList $run,("persistent-"+$phase) -TimeoutMilliseconds 15000
+                    if($p.ExitCode -ne 0){throw "Persistent package policy failed exit=$($p.ExitCode) $($p.Stderr)"}
+                    $controllerPid=$p.ProcessId
+                    # A separate process must read the persisted policy after
+                    # the writer has already exited and closed its WFP engine.
+                    $p=Invoke-BettBoxLabProcess -FilePath 'C:\BettBox-AI-Acceptance\Tools\ManagedAppContainerPolicy.exe' -ArgumentList $run,("persistent-read-"+$phase) -TimeoutMilliseconds 15000
+                    if($p.ExitCode -ne 0){throw "Persistent policy did not survive controller exit $($p.Stderr)"}
+                }else{[IO.File]::WriteAllText("$global:ExperimentControlRoot\policy.request",$phase)}
                 $until=[DateTime]::UtcNow.AddSeconds(10)
                 do{
-                    if($global:ExperimentPolicy.HasExited){throw ('The package policy helper exited '+(Get-Content -LiteralPath "$global:ExperimentRoot\policy.err" -Raw))}
+                    if(-not $persistent -and $global:ExperimentPolicy.HasExited){throw ('The package policy helper exited '+(Get-Content -LiteralPath "$global:ExperimentRoot\policy.err" -Raw))}
                     $state=$null
                     try{$state=Get-Content -LiteralPath "$global:ExperimentControlRoot\policy.status.json" -Raw -ErrorAction Stop|ConvertFrom-Json}catch{}
-                    if($state.phase -ceq $phase -and $state.readback_verified -ceq $true -and $state.pid -eq $global:ExperimentPolicy.Id){
+                    $identityVerified=if($persistent){$state.persistent_lab_policy -ceq $true -and $state.dynamic_lab_policy -ceq $false -and $state.pid -eq $p.ProcessId}else{$state.pid -eq $global:ExperimentPolicy.Id}
+                    if($state.phase -ceq $phase -and $state.readback_verified -ceq $true -and $identityVerified){
+                        if($persistent){
+                            $state|Add-Member -NotePropertyName controller_exited_verified -NotePropertyValue $true
+                            $state|Add-Member -NotePropertyName controller_pid -NotePropertyValue $controllerPid
+                        }
                         if($phase -ceq 'held' -and $global:ExperimentCores.ContainsKey('client')){
                             $core=$global:ExperimentCores['client']
                             try{Save-BettBoxLabCoreLogs $core ('held-'+[char](97+$global:ExperimentHoldCount))}finally{Stop-BettBoxLabCore $core;$global:ExperimentCores.Remove('client')}
@@ -242,6 +263,36 @@ function Invoke-BettBoxAppContainerAcceptance {
             $result[('policy_'+$checks.Count+'_'+$Phase)]=$state
         }
         Set-AppContainerLabPolicy held
+        if($PersistentPolicy){
+            $result.transaction_crash=Invoke-Command -Session $pro -ArgumentList $run -ScriptBlock {
+                param($run)
+                $env:BETTBOX_AI_OFFLINE_LAB='1'
+                $marker=Join-Path $global:ExperimentControlRoot 'policy.transaction.ready'
+                if(Test-Path -LiteralPath $marker){throw 'The transaction crash marker already exists'}
+                $file='C:\BettBox-AI-Acceptance\Tools\ManagedAppContainerPolicy.exe'
+                $writer=Start-Process -FilePath $file -ArgumentList $run,'persistent-pause-active' -WindowStyle Hidden -PassThru -RedirectStandardOutput "$global:ExperimentRoot\transaction-crash.out" -RedirectStandardError "$global:ExperimentRoot\transaction-crash.err"
+                try{
+                    $until=[DateTime]::UtcNow.AddSeconds(10)
+                    do{
+                        if(Test-Path -LiteralPath $marker){break}
+                        if($writer.HasExited){throw ('The uncommitted policy writer exited '+(Get-Content -LiteralPath "$global:ExperimentRoot\transaction-crash.err" -Raw))}
+                        Start-Sleep -Milliseconds 50
+                    }while([DateTime]::UtcNow -lt $until)
+                    if(-not(Test-Path -LiteralPath $marker) -or (Get-Content -LiteralPath $marker -Raw) -cne 'uncommitted'){throw 'The lab writer did not reach its uncommitted release'}
+                    $owned=Get-CimInstance Win32_Process -Filter "ProcessId=$($writer.Id)"
+                    if($writer.HasExited -or $owned.ExecutablePath -cne $file -or $owned.CommandLine -notmatch [regex]::Escape($run+' persistent-pause-active')){throw 'The crash test policy process identity changed'}
+                    Stop-Process -Id $writer.Id -Force
+                    if(-not $writer.WaitForExit(5000)){throw 'The interrupted writer did not exit'}
+                    $p=Invoke-BettBoxLabProcess -FilePath $file -ArgumentList $run,'persistent-read-held' -TimeoutMilliseconds 15000
+                    if($p.ExitCode -ne 0){throw "A crashed release transaction lost the hold $($p.Stderr)"}
+                    $state=Get-Content -LiteralPath "$global:ExperimentControlRoot\policy.status.json" -Raw|ConvertFrom-Json
+                    if($state.phase -cne 'held' -or -not $state.readback_verified -or $state.pid -ne $p.ProcessId){throw 'The pre-crash hold was not read by a fresh process'}
+                    [pscustomobject]@{writer_pid=$writer.Id;writer_terminated=$true;uncommitted_release=$true;policy=$state}
+                }finally{if(-not $writer.HasExited){Stop-Process -Id $writer.Id -Force;$writer.WaitForExit(5000)|Out-Null};$writer.Dispose()}
+            }
+            Invoke-AppContainerCheck proxy crashed-writer-held $true $false
+            Invoke-AppContainerCheck tcp4 crashed-writer-ordinary $false $true
+        }
         foreach($mode in $modes){Invoke-AppContainerCheck $mode "contained-held-$mode" $true $false}
         Set-AppContainerLabPolicy active
         foreach($mode in $modes){Invoke-AppContainerCheck $mode "contained-active-$mode" $true ($mode -in 'proxy','child-proxy','node-proxy','node-child-proxy')}
@@ -263,9 +314,87 @@ function Invoke-BettBoxAppContainerAcceptance {
         Set-AppContainerLabPolicy held
         foreach($mode in $modes){Invoke-AppContainerCheck $mode "contained-final-$mode" $true $false}
         Invoke-AppContainerCheck tcp4 final-ordinary $false $true
+        if($RestartProtectedGuest){
+            # Preserve only finite test cleanup data across the disposable
+            # guest reboot. No host networking or login state is changed.
+            $context=Invoke-Command -Session $pro -ScriptBlock {
+                [pscustomobject]@{
+                    root=$global:ExperimentRoot;control=$global:ExperimentControlRoot
+                    address=$global:ExperimentAddress;rules=$global:ExperimentRules
+                    dns_before=$global:ExperimentDnsBefore;dns_interface=$global:ExperimentDnsInterface
+                    hold_count=$global:ExperimentHoldCount
+                    boot=(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('o')
+                }
+            }
+            Remove-PSSession $pro
+            $pro=$null
+            Restart-VM -VM $proVm -Force
+            $until=[DateTime]::UtcNow.AddMinutes(4)
+            do{
+                try{$pro=New-PSSession -VMId $proVm.Id -Credential $ProCredential -ErrorAction Stop}
+                catch{if([DateTime]::UtcNow -ge $until){throw};Start-Sleep -Seconds 3}
+            }until($null -ne $pro)
+            $result.reboot=Invoke-Command -Session $pro -ArgumentList $context,$run -ScriptBlock {
+                param($context,$run)
+                $global:ErrorActionPreference='Stop'
+                if($env:COMPUTERNAME -cne 'AI-GUARD-PRO' -or @(Get-NetRoute|Where-Object DestinationPrefix -in '0.0.0.0/0','::/0').Count){throw 'The rebooted guest must remain the fixed offline protected VM'}
+                $boot=(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('o')
+                if($boot -ceq $context.boot){throw 'The disposable guest boot time did not change'}
+                $global:ExperimentRoot=$context.root
+                $global:ExperimentControlRoot=$context.control
+                $global:ExperimentAddress=$context.address
+                $global:ExperimentRules=@($context.rules)
+                $global:ExperimentDnsBefore=@($context.dns_before)
+                $global:ExperimentDnsInterface=$context.dns_interface
+                $global:ExperimentHoldCount=$context.hold_count
+                $global:ExperimentPersistentInstalled=$true
+                $global:ExperimentCores=@{}
+                $global:ExperimentPolicy=$null
+                $global:ExperimentProcess=$null
+                Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned -Force
+                . 'C:\BettBox-AI-Acceptance\Tools\Invoke-LabProcess.ps1'
+                . 'C:\BettBox-AI-Acceptance\Tools\Invoke-LabCore.ps1'
+                $env:BETTBOX_AI_OFFLINE_LAB='1'
+                # Read before invoking any policy writer after reboot.
+                $p=Invoke-BettBoxLabProcess -FilePath 'C:\BettBox-AI-Acceptance\Tools\ManagedAppContainerPolicy.exe' -ArgumentList $run,'persistent-read-held' -TimeoutMilliseconds 15000
+                if($p.ExitCode -ne 0){throw "The package hold did not survive reboot $($p.Stderr)"}
+                $state=Get-Content -LiteralPath "$global:ExperimentControlRoot\policy.status.json" -Raw|ConvertFrom-Json
+                if(-not $state.readback_verified -or -not $state.persistent_lab_policy -or $state.phase -cne 'held' -or $state.pid -ne $p.ProcessId){throw 'Post-reboot persisted rule readback was not confirmed'}
+                $dns=Get-DnsClientServerAddress -InterfaceIndex $global:ExperimentDnsInterface -AddressFamily IPv4
+                $dnsAfterBoot=@($dns.ServerAddresses)
+                # DNS is a finite receiver fixture, separate from the persisted
+                # WFP assertion above. Reinitialize it after guest startup and
+                # record its pre-reset state for a reproducible positive test.
+                Set-DnsClientServerAddress -InputObject $dns -ServerAddresses 192.0.2.20
+                $ready=Join-Path $global:ExperimentRoot 'local.ready'
+                if(Test-Path -LiteralPath $ready){Remove-Item -LiteralPath $ready}
+                $oldLog=Join-Path $global:ExperimentRoot 'local.jsonl'
+                $preservedLog=Join-Path $global:ExperimentRoot 'local-pre-reboot.jsonl'
+                if(Test-Path -LiteralPath $preservedLog){throw 'The preserved local receiver evidence already exists'}
+                Move-Item -LiteralPath $oldLog -Destination $preservedLog
+                $global:ExperimentProcess=Start-Process -FilePath 'C:\BettBox-AI-Acceptance\Tools\ManagedLocalNetworkReceiver.exe' -ArgumentList local,$run,local -WindowStyle Hidden -PassThru -RedirectStandardOutput "$global:ExperimentRoot\local-reboot.out" -RedirectStandardError "$global:ExperimentRoot\local-reboot.err"
+                $until=[DateTime]::UtcNow.AddSeconds(15)
+                do{if(Test-Path -LiteralPath $ready){break};if($global:ExperimentProcess.HasExited){throw 'Post-reboot local receiver exited'};Start-Sleep -Milliseconds 100}while([DateTime]::UtcNow -lt $until)
+                if(-not(Test-Path -LiteralPath $ready)){throw 'Post-reboot local receiver was not ready'}
+                [pscustomobject]@{before=$context.boot;after=$boot;policy=$state;read_before_write=$true;dns_after_boot=$dnsAfterBoot;dns_fixture_reinitialized=$true}
+            }
+            foreach($mode in @('tcp4','tcp6','udp4','udp6','system-dns','local-tcp','local-udp')){Invoke-AppContainerCheck $mode "reboot-ordinary-$mode" $false $true}
+            foreach($mode in @('tcp4','tcp6','system-dns','local-tcp','local-udp','child-other','proxy','child-proxy')){Invoke-AppContainerCheck $mode "reboot-held-$mode" $true $false}
+            if($NodeBinary){foreach($mode in @('node-tcp4','node-proxy','node-child-proxy')){Invoke-AppContainerCheck $mode "reboot-held-$mode" $true $false}}
+            Set-AppContainerLabPolicy active
+            foreach($mode in @('proxy','child-proxy')){Invoke-AppContainerCheck $mode "reboot-active-$mode" $true $true}
+            if($NodeBinary){foreach($mode in @('node-proxy','node-child-proxy')){Invoke-AppContainerCheck $mode "reboot-active-$mode" $true $true}}
+            Set-AppContainerLabPolicy held
+            Invoke-AppContainerCheck proxy reboot-final-held $true $false
+            Invoke-AppContainerCheck tcp4 reboot-final-ordinary $false $true
+        }
         $result.completed_checks=$true
         $entries=@()
-        foreach($pair in @(@($pro,'local'),@($rcv,'receiver'))){$entries+=@(Invoke-Command -Session $pair[0] -ArgumentList $pair[1] -ScriptBlock {param($role);Get-Content -LiteralPath "$global:ExperimentRoot\$role.jsonl"}|ForEach-Object{$_|ConvertFrom-Json})}
+        foreach($pair in @(@($pro,'local'),@($rcv,'receiver'))){$entries+=@(Invoke-Command -Session $pair[0] -ArgumentList $pair[1] -ScriptBlock {
+            param($role)
+            if($role -ceq 'local' -and (Test-Path -LiteralPath "$global:ExperimentRoot\local-pre-reboot.jsonl")){Get-Content -LiteralPath "$global:ExperimentRoot\local-pre-reboot.jsonl"}
+            Get-Content -LiteralPath "$global:ExperimentRoot\$role.jsonl"
+        }|ForEach-Object{$_|ConvertFrom-Json})}
         foreach($check in $checks){
             $matches=@($entries|Where-Object{$_.Label -ceq $check.label -or $_.Label.StartsWith($check.label+'.')})
             $check|Add-Member -NotePropertyName receiver_count -NotePropertyValue $matches.Count
@@ -285,6 +414,12 @@ function Invoke-BettBoxAppContainerAcceptance {
         if($pro){
             try{$result.profile_cleanup=Invoke-Command -Session $pro -ArgumentList $run -ScriptBlock {
                 param($run)
+                if($global:ExperimentPersistentInstalled){
+                    $env:BETTBOX_AI_OFFLINE_LAB='1'
+                    $p=Invoke-BettBoxLabProcess -FilePath 'C:\BettBox-AI-Acceptance\Tools\ManagedAppContainerPolicy.exe' -ArgumentList $run,'persistent-cleanup' -TimeoutMilliseconds 15000
+                    if($p.ExitCode -ne 0){throw "Owned persistent policy cleanup failed $($p.Stderr)"}
+                    $global:ExperimentPersistentInstalled=$false
+                }
                 if(Test-Path "$global:ExperimentRoot\appcontainer.owned"){
                     $p=Invoke-BettBoxLabProcess -FilePath 'C:\BettBox-AI-Acceptance\Tools\ManagedAppContainerProbe.exe' -ArgumentList cleanup,$run,cleanup -TimeoutMilliseconds 15000
                     if($p.ExitCode -ne 0){throw "Profile cleanup failed $($p.Stderr)"};$p
