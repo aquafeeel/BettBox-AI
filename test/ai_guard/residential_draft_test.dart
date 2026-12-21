@@ -69,6 +69,9 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    expect(find.text('实验功能，暂勿用于真实账号'), findsOneWidget);
+    expect(find.textContaining('未登记的子进程'), findsOneWidget);
+    expect(find.textContaining('Windows 代发的 DNS 查询'), findsOneWidget);
     await tester.tap(find.text('读取 BettBox 机场节点'));
     await tester.pumpAndSettle();
     final fields = find.byType(TextField);

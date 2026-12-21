@@ -5,6 +5,7 @@ import 'package:bett_box/ai_guard/ip_reputation_runtime.dart';
 
 import 'residential_draft.dart';
 import 'ip_reputation.dart';
+import 'protection_scope_notice.dart';
 
 class AiGuardView extends StatefulWidget {
   const AiGuardView({
@@ -68,15 +69,16 @@ class _AiGuardViewState extends State<AiGuardView> {
 
   String _managedMessage(ManagedGuardSnapshot? value) {
     if (value == null || !value.online) {
-      if (value?.enrolled == true) return '服务离线，已登记软件保持阻断。请恢复服务后再启动受保护软件。';
+      if (value?.enrolled == true) return '服务离线，当前阻断状态无法核验。请恢复服务后再启动已登记程序。';
       return '配套服务尚未安装。开启保护时会请求管理员确认。';
     }
     if (value.active) {
-      return '保护中，出口 ${value.expectedIp} 已核验，${value.programPaths.length} 个软件受保护。';
+      return '已登记程序的固定出口已核验，出口 ${value.expectedIp}，共 ${value.programPaths.length} 个程序路径。';
     }
-    if (value.enrolled && (value.blockedVerified || value.phase == 'held')) {
-      return '已阻断，受保护软件保持断网。恢复固定出口并完成核验后自动恢复。';
+    if (value.enrolled && value.blockedVerified) {
+      return '已阻断已登记程序的直接连接。恢复固定出口并完成核验后恢复指定代理连接。';
     }
+    if (value.enrolled) return '尚无法核验已登记程序的阻断状态，请勿启动真实软件账号。';
     return '服务在线，尚未启用受保护软件。';
   }
 
@@ -87,6 +89,8 @@ class _AiGuardViewState extends State<AiGuardView> {
       Text('住宅线路保护', style: Theme.of(context).textTheme.headlineMedium),
       const SizedBox(height: 8),
       const Text('为固定住宅出口设置断网保护，避免住宅链路故障时应用绕行到其他网络。'),
+      const SizedBox(height: 12),
+      const ProtectionScopeNotice(),
       const SizedBox(height: 16),
       FutureBuilder<ManagedGuardSnapshot>(
         future: _managedStatus,
@@ -157,7 +161,10 @@ class _AiGuardViewState extends State<AiGuardView> {
       ),
       const SizedBox(height: 24),
       if (widget.loadBase != null)
-        ResidentialDraftView(loadBase: widget.loadBase!),
+        ResidentialDraftView(
+          loadBase: widget.loadBase!,
+          showScopeNotice: false,
+        ),
     ],
   );
 }

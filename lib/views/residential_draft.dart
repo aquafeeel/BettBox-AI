@@ -10,6 +10,8 @@ import 'package:bett_box/ai_guard/managed_bridge.dart';
 import 'package:bett_box/ai_guard/managed_lock.dart';
 import 'package:bett_box/ai_guard/managed_service_installer.dart';
 
+import 'protection_scope_notice.dart';
+
 typedef ProtectedExecutablePicker = Future<List<String>?> Function();
 
 /// Residential configuration form. Credentials remain in memory until the
@@ -23,6 +25,7 @@ class ResidentialDraftView extends StatefulWidget {
     this.installer,
     this.pickExecutables,
     this.autoRefresh = true,
+    this.showScopeNotice = true,
   });
 
   final Future<Map<String, Object?>> Function() loadBase;
@@ -30,6 +33,7 @@ class ResidentialDraftView extends StatefulWidget {
   final ManagedServiceInstaller? installer;
   final ProtectedExecutablePicker? pickExecutables;
   final bool autoRefresh;
+  final bool showScopeNotice;
 
   @override
   State<ResidentialDraftView> createState() => _ResidentialDraftViewState();
@@ -293,7 +297,13 @@ class _ResidentialDraftViewState extends State<ResidentialDraftView> {
       const SizedBox(height: 8),
       Text(_statusText(), style: Theme.of(context).textTheme.bodyMedium),
       const SizedBox(height: 8),
-      const Text('只需选择一个机场节点、填写固定住宅代理并指定软件。服务会锁定住宅出口。故障时仅阻断所选软件，其他应用继续使用本机网络。'),
+      const Text(
+        '选择一个机场节点、填写固定住宅代理并指定程序。服务会核验住宅出口，故障时阻断已登记程序的直接连接。其他应用保持原网络配置。',
+      ),
+      if (widget.showScopeNotice) ...[
+        const SizedBox(height: 8),
+        const ProtectionScopeNotice(),
+      ],
       const SizedBox(height: 12),
       OutlinedButton(
         onPressed: _loading || _applying ? null : _load,
@@ -416,12 +426,12 @@ class _ResidentialDraftViewState extends State<ResidentialDraftView> {
           : '服务尚未安装。首次开启时会请求管理员确认。';
     }
     if (_status.phase == 'active' && _status.active) {
-      return '保护中 · 固定出口 ${_status.expectedIp} · ${_status.programPaths.length} 个程序';
+      return '已登记程序的固定出口已核验 · ${_status.expectedIp} · ${_status.programPaths.length} 个程序路径';
     }
-    if (_status.enrolled &&
-        (_status.blockedVerified || _status.phase == 'held')) {
-      return '已阻断 · 受保护软件保持断网，等待固定住宅出口恢复。';
+    if (_status.enrolled && _status.blockedVerified) {
+      return '已阻断已登记程序的直接连接，等待固定住宅出口恢复。';
     }
+    if (_status.enrolled) return '尚无法核验已登记程序的阻断状态，请勿启动真实软件账号。';
     return '服务在线 · 尚未完成住宅线路核验。';
   }
 }

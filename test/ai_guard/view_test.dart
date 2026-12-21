@@ -5,6 +5,59 @@ import 'package:bett_box/ai_guard/managed_bridge.dart';
 import 'package:bett_box/views/ai_guard.dart';
 
 void main() {
+  testWidgets('unverified held phase cannot claim verified blocking', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: AiGuardView(
+            loadManagedStatus: () async => const ManagedGuardSnapshot(
+              online: true,
+              enrolled: true,
+              phase: 'held',
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('尚无法核验已登记程序的阻断状态，请勿启动真实软件账号。'), findsOneWidget);
+    expect(find.textContaining('已阻断已登记程序的直接连接'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('verified route keeps the incomplete coverage warning visible', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: AiGuardView(
+            loadManagedStatus: () async => const ManagedGuardSnapshot(
+              online: true,
+              enrolled: true,
+              phase: 'active',
+              coreVerified: true,
+              fresh: true,
+              serviceBootId: 'lab-boot',
+              generation: 1,
+              expectedIp: '192.0.2.1',
+              observedIp: '192.0.2.1',
+              programPaths: [r'C:\Apps\Probe.exe'],
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('实验功能，暂勿用于真实账号'), findsOneWidget);
+    expect(find.textContaining('未登记的子进程'), findsOneWidget);
+    expect(find.textContaining('Windows 代发的 DNS 查询'), findsOneWidget);
+    expect(find.textContaining('已登记程序的固定出口已核验'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('load exceptions are hidden and refresh can recover', (
     tester,
   ) async {
@@ -27,10 +80,7 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(find.text('读取保护状态失败，请检查服务后重试'), findsOneWidget);
-    expect(
-      find.text('配套服务尚未安装。开启保护时会请求管理员确认。'),
-      findsOneWidget,
-    );
+    expect(find.text('配套服务尚未安装。开启保护时会请求管理员确认。'), findsOneWidget);
     expect(find.textContaining('secret'), findsNothing);
     await tester.tap(find.text('刷新状态'));
     await tester.pumpAndSettle();
