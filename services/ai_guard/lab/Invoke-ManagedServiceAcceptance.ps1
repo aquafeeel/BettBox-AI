@@ -330,6 +330,9 @@ function Invoke-BettBoxManagedServiceAcceptance {
         Invoke-ManagedLabProbe core-crash-first $true $true $false
         Invoke-ManagedLabProbe core-crash-direct $true $false $false
         Invoke-ManagedLabProbe core-crash-ordinary $false $false $true
+        # The managed monitor runs asynchronously. Require an observed fault
+        # transition so a stale active snapshot cannot be mistaken for recovery.
+        $result.core_fault = Wait-ManagedLabPhase recovering
         $result.core_recovered = Wait-ManagedLabPhase active
         Invoke-ManagedLabProbe core-restored $true $true $true
         $result.service_crash = Invoke-Command -Session $pro -ScriptBlock {
@@ -341,6 +344,7 @@ function Invoke-BettBoxManagedServiceAcceptance {
         Invoke-ManagedLabProbe service-crash-first $true $true $false
         Invoke-ManagedLabProbe service-crash-direct $true $false $false
         Invoke-ManagedLabProbe service-crash-ordinary $false $false $true
+        $result.service_fault = Wait-ManagedLabPhase recovering -Seconds 100
         $result.service_recovered = Wait-ManagedLabPhase active -Seconds 100
         Invoke-ManagedLabProbe service-restored $true $true $true
         $bootBefore = Invoke-Command -Session $pro -ScriptBlock { (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('o') }
