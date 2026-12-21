@@ -7,7 +7,6 @@ import 'package:path/path.dart' as path;
 import 'package:bett_box/ai_guard/config_transaction.dart';
 import 'package:bett_box/ai_guard/fixed_route.dart';
 import 'package:bett_box/ai_guard/managed_bridge.dart';
-import 'package:bett_box/ai_guard/managed_lock.dart';
 import 'package:bett_box/ai_guard/managed_service_installer.dart';
 
 import 'protection_scope_notice.dart';
@@ -95,7 +94,6 @@ class _ResidentialDraftViewState extends State<ResidentialDraftView> {
     final request = ++_statusRequest;
     final value = await _backend.readStatus();
     if (!mounted || request != _statusRequest) return;
-    if (value.enrolled) managedProtectionLock.retain();
     setState(() {
       _status = value;
       if (value.online && !_notificationDraftChanged) {
@@ -228,14 +226,11 @@ class _ResidentialDraftViewState extends State<ResidentialDraftView> {
       final result = await _backend.configure(request);
       switch (result) {
         case GuardedConfigOutcome.committed:
-          managedProtectionLock.retain();
           _message =
               '配置已核验，固定代理线路已启用。所选程序的直连受限。子进程和系统 DNS 的完整隔离仍须使用经验证的隔离启动入口。';
         case GuardedConfigOutcome.held:
-          managedProtectionLock.retain();
           _message = '配置未能通过核验，所选软件已保持断网。请检查前置节点和住宅代理后再试。';
         case GuardedConfigOutcome.unknown:
-          managedProtectionLock.retain();
           _message = '管理员确认未完成，或服务未能确认最终结果。请保持软件关闭并刷新服务状态，确认阻断后再使用。';
         case GuardedConfigOutcome.busy:
           _message = '另一个配置任务正在运行，请稍后再试。';

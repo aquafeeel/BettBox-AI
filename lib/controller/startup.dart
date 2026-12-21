@@ -84,7 +84,7 @@ extension AppControllerStartup on AppController {
         await prefs?.setBool('is_tun_running', false);
       }
       await savePreferences();
-      if (proxy != null && !managedProtectionLock.enabled) {
+      if (proxy != null) {
         await proxy!.stopProxy();
       }
       await clashCore.shutdown();
@@ -95,7 +95,7 @@ extension AppControllerStartup on AppController {
       commonPrint.warn('Exit cleanup failed: $e');
     } finally {
       try {
-        if (!managedProtectionLock.enabled) await system.updateDns(true);
+        await system.updateDns(true);
       } catch (e) {
         commonPrint.warn('Restore system DNS failed: $e', module: 'System');
       }
@@ -313,12 +313,6 @@ extension AppControllerStartup on AppController {
   }
 
   Future<void> _initStatus() async {
-    if (managedProtectionLock.enabled) {
-      // The normal core remains a subscription parser with no inbound listener.
-      await clashCore.clashInterface.stopListener();
-      await proxy?.startProxy(17890);
-      return;
-    }
     final prefs = await preferences.sharedPreferencesCompleter.future;
     final restartAutoStart = await _takeRestartAutoStart();
 
