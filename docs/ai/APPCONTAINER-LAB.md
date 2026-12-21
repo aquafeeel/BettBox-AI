@@ -51,6 +51,23 @@
 
 后续运行先核验容器阻断，再终止旧客户端核心。节点恢复期间保持阻断，使用新核心后才放行。55 项和 59 项的后续运行均未观察到该旧请求重放。此处由实验控制器显式执行。产品的旧路径保护后台随后通过 `e40c1d5` 接入相同终止顺序，并由 `2ecfa3e` 的 45 项实际服务检查复核。AppContainer 的自动故障处理仍未接入产品。
 
+### 持久规则、事务中断与重启
+
+`a74197c` 增加显式持久实验模式，默认仍为动态模式。每个操作使用有限进程，写入进程退出并关闭 WFP 引擎后，另一个进程回读相同包 SID、动作、层、条件、提供者、子层和持久标记。禁用规则不能通过回读。提供者关联固定来宾中已存在的自动启动 `BettBoxAIGuardService`，没有注册额外服务。
+
+13:02 至 13:04 UTC，持久模式通过 79 项检查，证据目录为 `acceptance/appcontainer-20261221T130232Z`。13:10 至 13:13 UTC，增加事务中断及保护来宾重启后通过 105 项，接收端核验与清理均通过，证据目录为 `acceptance/appcontainer-20261221T131006Z`。
+
+- 在放行事务已删除阻断规则但尚未提交时，强制终止本轮写入进程。新进程回读原五条阻断规则，容器代理请求失败，普通请求成功。
+- 只重启保护来宾。重启前后启动时间改变，在任何规则写入之前回读原五条持久规则，随后验证容器直连、子进程、系统 DNS 和回环阻断。
+- 显式放行后，原生及 Node.js 主程序和子进程通过固定双跳恢复。再次阻断后代理失败，普通请求继续成功。
+- 结束时只删除本轮精确键值且条件回读一致的规则、子层和提供者，再删除本轮容器及授权。清理结果回读为 `removed=true`，没有移除产品已有的路径保护规则。
+
+105 项包括四项控制目录写入检查。规则辅助程序 SHA256 为 `27c3c95d6c55193481be8be8c4ba0d753b30d545d40935be106dfe55f5ffd0e9`，没有安装到产品目录。
+
+前一轮重启实验 `acceptance/appcontainer-20261221T130521Z` 的普通 DNS 正向对照失败，整体保留为失败。后续回读确认来宾重启后的 DNS 地址仍是私有接收器 `192.0.2.20`，在读取持久 WFP 状态之后重新初始化这项测试 DNS 配置，再执行正负对照。它没有修改宿主机 DNS，也不代表产品的真实 DNS 启动恢复已经验收。初期固定子层权重的回读值不一致也使实验停止，改用本轮独立权重并继续精确回读后复核通过。
+
+13:16 至 13:18 UTC，默认动态模式再次通过 79 项，证据目录为 `acceptance/appcontainer-20261221T131630Z`。此前回归发现 PowerShell 远程参数将模式值作为非空文本传入，已由 `0e9ad26` 改为显式布尔表达式。失败轮次保留，其独有容器及授权已单独清理并回读成功。辅助进程仍只在固定离线来宾运行。
+
 ## 可复现入口
 
 代码位于以下文件。
@@ -58,7 +75,7 @@
 - `services/ai_guard/lab/ManagedAppContainerProbe.cs` 提供固定来宾启动及专用配置清理。
 - `services/ai_guard/lab/ManagedAppContainerNetworkProbe.go` 提供原生令牌记录及固定地址请求。
 - `services/ai_guard/lab/ManagedNodeAppContainerProbe.cjs` 提供可选 Node.js 兼容性脚本及显式完成记录。
-- `services/ai_guard/crates/cg-platform/examples/appcontainer_policy_lab.rs` 提供动态包 SID 过滤与回读。
+- `services/ai_guard/crates/cg-platform/examples/appcontainer_policy_lab.rs` 提供动态及显式持久包 SID 过滤、回读与精确清理。
 - `services/ai_guard/lab/Invoke-AppContainerAcceptance.ps1` 提供有限运行器，导入脚本不会操作虚拟机。
 - `services/ai_guard/lab/Test-ManagedAppContainerProbe.ps1` 检查宿主机拒绝、编译、固定范围与运行器结构。
 
@@ -66,13 +83,15 @@
 
 Node.js 检查为可选项，需要额外提供 `NodeBinary` 和 `ExpectedNodeSha256`。运行器只复制已核对的本地可执行文件，不下载运行时。
 
+`PersistentPolicy` 显式启用持久实验、独立进程回读及未提交事务的中断检查。`RestartProtectedGuest` 进一步重启固定保护来宾，只有同时启用持久模式才接受。没有启用时不执行重启。原始凭据、二进制及证据仍保存在仓库外。
+
 现有受管服务必须已处于已核验阻断状态，且固定代理端口没有其他监听者。运行器不会恢复、删除检查点，也不会修改宿主机路由或代理。临时 IPv6、来宾 DNS、入站规则、专用 AppContainer 和回环豁免均按本轮身份清理。证据与合成节点配置保存在仓库外。
 
 ## 接入产品前的要求
 
 当前原型只适合可行性验收，仍有以下边界。
 
-- 实验 WFP 使用动态会话，辅助进程退出时规则会移除。产品需要持久规则和服务恢复。
+- 默认实验 WFP 使用动态会话，辅助进程退出时规则会移除。显式持久实验已验证规则跨进程及来宾重启保留，但尚未接入产品的配置、启动恢复和生命周期。
 - 回环豁免是 Windows 调试机制。产品需要验证其适用性，并认证固定代理监听者，端口号本身不能认证进程。
 - 控制文件位于单独的管理员和 SYSTEM 目录。不得把放行控制文件放进容器可写目录。
 - 受保护程序必须在隔离创建时启动。已经运行的普通进程不能靠后续登记路径获得相同容器身份。
@@ -80,8 +99,10 @@ Node.js 检查为可选项，需要额外提供 `NodeBinary` 和 `ExpectedNodeSh
 - .NET 和 Node.js 在初期服务会话实验中出现启动失败。失败时没有产生网络请求，没有计为防护通过。Node.js 固定脚本现已完成上述检查，.NET、实际 Agent、交互终端和系统 DNS 的正常退出仍须独立验证。
 - 产品自动故障检测、固定出口核验、事务提交、通知、恢复、更新和卸载尚未接入这套原型。
 
-主流程后续扩展至 45 项通过，隔离原型扩展至 79 项通过，均不能替代生产严格模式的完整验收，也不能承诺账号风控结果或服务商换出口时的首包保证。
+主流程后续扩展至 45 项通过，隔离原型在显式持久与重启模式扩展至 105 项通过，均不能替代生产严格模式的完整验收，也不能承诺账号风控结果或服务商换出口时的首包保证。
 
 ## 参考
 
 [Microsoft AppContainer 隔离说明](https://learn.microsoft.com/en-us/windows/win32/secauthz/appcontainer-isolation)描述其资源与网络边界。[WFP 条件及所在层](https://learn.microsoft.com/en-us/windows/win32/fwp/filtering-conditions-available-at-each-filtering-layer)用于核对包 SID 过滤条件。[回环调试配置说明](https://learn.microsoft.com/en-us/windows/win32/api/networkisolation/nf-networkisolation-networkisolationsetappcontainerconfig)说明相关配置的调试用途。
+
+[WFP 过滤规则](https://learn.microsoft.com/en-us/windows/win32/api/fwpmtypes/ns-fwpmtypes-fwpm_filter0)、[提供者](https://learn.microsoft.com/en-us/windows/win32/api/fwpmtypes/ns-fwpmtypes-fwpm_provider0)及[子层](https://learn.microsoft.com/en-us/windows/win32/api/fwpmtypes/ns-fwpmtypes-fwpm_sublayer0)的持久和禁用标记用于约束本轮重启回读。
