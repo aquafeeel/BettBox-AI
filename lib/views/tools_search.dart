@@ -13,6 +13,19 @@ extension _ToolsSearchItems on _ToolViewState {
     final otherSettingsCategory =
         '$settingsCategory/${appLocalizations.otherSettings}';
 
+    if (system.isWindows) {
+      final shortcut = buildAiGuardShortcut();
+      items.add(
+        _SearchItem(
+          title: shortcut.title,
+          subtitle: shortcut.subtitle,
+          category: settingsCategory,
+          leading: shortcut.icon,
+          onTap: (context, _) => shortcut.open(context),
+        ),
+      );
+    }
+
     for (final item in moreItems) {
       items.add(
         _SearchItem(

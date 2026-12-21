@@ -91,6 +91,25 @@ class ToolsShortcut {
   }
 }
 
+ToolsShortcut buildAiGuardShortcut() => ToolsShortcut(
+  icon: const AppIcon(Icons.shield_outlined),
+  title: 'AI 保护',
+  subtitle: '固定住宅 IP 与保护服务状态',
+  builder: (_) => AiGuardView(
+    loadBase: () async {
+      if (globalState.config.currentProfile == null) {
+        throw const FormatException('No active profile');
+      }
+      final content = await globalState.getRuntimeConfigContent(
+        patchConfig: globalState.config.patchClashConfig,
+        runScript: false,
+      );
+      return (jsonDecode(jsonEncode(loadYaml(content))) as Map)
+          .cast<String, Object?>();
+    },
+  ),
+);
+
 List<ToolsShortcut> getToolsShortcuts(
   List<NavigationItem> moreItems,
   List<SidebarFlyoutEntry> entries,
@@ -113,25 +132,7 @@ List<ToolsShortcut> getToolsShortcuts(
   }
 
   return [
-    if (system.isWindows)
-      ToolsShortcut(
-        icon: const AppIcon(Icons.shield_outlined),
-        title: 'AI 保护',
-        subtitle: '固定住宅 IP 与保护服务状态',
-        builder: (_) => AiGuardView(
-          loadBase: () async {
-            if (globalState.config.currentProfile == null) {
-              throw const FormatException('No active profile');
-            }
-            final content = await globalState.getRuntimeConfigContent(
-              patchConfig: globalState.config.patchClashConfig,
-              runScript: false,
-            );
-            return (jsonDecode(jsonEncode(loadYaml(content))) as Map)
-                .cast<String, Object?>();
-          },
-        ),
-      ),
+    if (system.isWindows) buildAiGuardShortcut(),
     for (final entry in SidebarFlyoutEntry.supportedValues)
       if (entries.contains(entry))
         ?switch (entry) {
@@ -361,6 +362,23 @@ class _ToolViewState extends ConsumerState<ToolsView> {
         : _buildSearchResults(searchItems);
 
     final items = [
+      if (system.isWindows)
+        _buildModernSection(
+          context,
+          items: [
+            Builder(
+              builder: (context) {
+                final shortcut = buildAiGuardShortcut();
+                return ListItem(
+                  leading: shortcut.icon,
+                  title: Text(shortcut.title),
+                  subtitle: Text(shortcut.subtitle!),
+                  onTap: () => shortcut.open(context),
+                );
+              },
+            ),
+          ],
+        ),
       Consumer(
         builder: (_, ref, _) {
           final state = ref.watch(moreToolsSelectorStateProvider);
