@@ -57,6 +57,8 @@ class _ResidentialDraftViewState extends State<ResidentialDraftView> {
   bool _loading = false;
   bool _applying = false;
   bool _feishuEnabled = false;
+  bool _notificationDraftChanged = false;
+  int _statusRequest = 0;
   Timer? _statusTimer;
 
   ManagedGuardBridge get _backend => widget.bridge ?? _bridge;
@@ -90,10 +92,16 @@ class _ResidentialDraftViewState extends State<ResidentialDraftView> {
   }
 
   Future<void> _refreshStatus() async {
+    final request = ++_statusRequest;
     final value = await _backend.readStatus();
-    if (!mounted) return;
+    if (!mounted || request != _statusRequest) return;
     if (value.enrolled) managedProtectionLock.retain();
-    setState(() => _status = value);
+    setState(() {
+      _status = value;
+      if (value.online && !_notificationDraftChanged) {
+        _feishuEnabled = value.notificationEnabled;
+      }
+    });
   }
 
   Future<void> _load() async {
@@ -257,6 +265,7 @@ class _ResidentialDraftViewState extends State<ResidentialDraftView> {
       );
       _webhook.clear();
       _secret.clear();
+      _notificationDraftChanged = false;
       await _refreshStatus();
       if (mounted) setState(() => _message = '飞书通知设置已安全保存。');
     } catch (_) {
@@ -413,7 +422,10 @@ class _ResidentialDraftViewState extends State<ResidentialDraftView> {
             value: _feishuEnabled,
             onChanged: _applying
                 ? null
-                : (value) => setState(() => _feishuEnabled = value),
+                : (value) => setState(() {
+                    _feishuEnabled = value;
+                    _notificationDraftChanged = true;
+                  }),
           ),
           _field('飞书自定义机器人 Webhook', _webhook),
           _field('签名密钥（机器人启用签名时填写）', _secret, secret: true),

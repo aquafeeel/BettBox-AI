@@ -8,6 +8,191 @@ import 'package:bett_box/views/residential_draft.dart';
 import 'fixed_route_test.dart' show baseConfig;
 
 void main() {
+  Future<void> showNotifications(
+    WidgetTester tester,
+    ManagedGuardBridge bridge, {
+    bool autoRefresh = false,
+  }) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: ResidentialDraftView(
+              loadBase: () async => baseConfig(),
+              bridge: bridge,
+              autoRefresh: autoRefresh,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('故障通知（飞书）'));
+    await tester.tap(find.text('故障通知（飞书）'));
+    await tester.pumpAndSettle();
+  }
+
+  Map<String, Object?> notificationStatus(bool enabled) => {
+    'daemon_online': true,
+    'status': 'managed_status',
+    'state': {
+      'phase': 'unconfigured',
+      'notification': {'hasWebhook': true, 'enabled': enabled},
+    },
+  };
+
+  testWidgets('notification switch reads the saved enabled state', (
+    tester,
+  ) async {
+    final bridge = ManagedGuardBridge(
+      isWindows: true,
+      transport: (_) async => notificationStatus(true),
+    );
+    await showNotifications(tester, bridge);
+    expect(
+      tester.widget<SwitchListTile>(find.byType(SwitchListTile)).value,
+      isTrue,
+    );
+  });
+
+  testWidgets('status polling preserves an unsaved notification choice', (
+    tester,
+  ) async {
+    final bridge = ManagedGuardBridge(
+      isWindows: true,
+      transport: (_) async => notificationStatus(true),
+    );
+    await showNotifications(tester, bridge, autoRefresh: true);
+    await tester.ensureVisible(find.byType(SwitchListTile));
+    await tester.tap(find.byType(SwitchListTile));
+    await tester.pump();
+    expect(
+      tester.widget<SwitchListTile>(find.byType(SwitchListTile)).value,
+      isFalse,
+    );
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pump();
+    expect(
+      tester.widget<SwitchListTile>(find.byType(SwitchListTile)).value,
+      isFalse,
+    );
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets(
+    'successful save reloads the authoritative notification setting',
+    (tester) async {
+      var enabled = true;
+      final saved = <bool>[];
+      final bridge = ManagedGuardBridge(
+        isWindows: true,
+        transport: (request) async {
+          if (request['op'] == 'save_feishu_config') {
+            enabled = request['enabled']! as bool;
+            saved.add(enabled);
+            return {'status': 'ack'};
+          }
+          return notificationStatus(enabled);
+        },
+      );
+      await showNotifications(tester, bridge, autoRefresh: true);
+      await tester.ensureVisible(find.byType(SwitchListTile));
+      await tester.tap(find.byType(SwitchListTile));
+      await tester.pump();
+      await tester.ensureVisible(find.text('保存通知设置'));
+      await tester.tap(find.text('保存通知设置'));
+      await tester.pumpAndSettle();
+      expect(saved, [false]);
+      expect(find.text('飞书通知设置已安全保存。'), findsOneWidget);
+      enabled = true;
+      await tester.pump(const Duration(seconds: 4));
+      await tester.pump();
+      expect(
+        tester.widget<SwitchListTile>(find.byType(SwitchListTile)).value,
+        isTrue,
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets('late status responses cannot replace a newer service snapshot', (
+    tester,
+  ) async {
+    final delayed = Completer<Map<String, Object?>>();
+    var reads = 0;
+    final bridge = ManagedGuardBridge(
+      isWindows: true,
+      transport: (_) async {
+        reads++;
+        if (reads == 2) return delayed.future;
+        return notificationStatus(true);
+      },
+    );
+    await showNotifications(tester, bridge, autoRefresh: true);
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pump();
+    expect(reads, 2);
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pump();
+    expect(reads, 3);
+    delayed.complete(notificationStatus(false));
+    await tester.pump();
+    expect(
+      tester.widget<SwitchListTile>(find.byType(SwitchListTile)).value,
+      isTrue,
+    );
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets(
+    'an offline status does not turn a saved notification choice off',
+    (tester) async {
+      var online = true;
+      final bridge = ManagedGuardBridge(
+        isWindows: true,
+        transport: (_) async => online ? notificationStatus(true) : {},
+      );
+      await showNotifications(tester, bridge, autoRefresh: true);
+      online = false;
+      await tester.pump(const Duration(seconds: 4));
+      await tester.pump();
+      expect(
+        tester.widget<SwitchListTile>(find.byType(SwitchListTile)).value,
+        isTrue,
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets('failed notification approval preserves the draft for retry', (
+    tester,
+  ) async {
+    final bridge = ManagedGuardBridge(
+      isWindows: true,
+      transport: (request) async {
+        if (request['op'] == 'save_feishu_config') {
+          throw const ManagedGuardException();
+        }
+        return notificationStatus(true);
+      },
+    );
+    await showNotifications(tester, bridge, autoRefresh: true);
+    await tester.ensureVisible(find.byType(SwitchListTile));
+    await tester.tap(find.byType(SwitchListTile));
+    await tester.pump();
+    await tester.ensureVisible(find.text('保存通知设置'));
+    await tester.tap(find.text('保存通知设置'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('飞书设置未保存'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pump();
+    expect(
+      tester.widget<SwitchListTile>(find.byType(SwitchListTile)).value,
+      isFalse,
+    );
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('administrator notification approval disables repeated actions', (
     tester,
   ) async {
