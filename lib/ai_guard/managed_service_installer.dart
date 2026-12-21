@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:ffi/ffi.dart';
 
+import 'child_process.dart';
 import 'managed_bridge.dart';
 
 typedef ManagedElevationRequest = Future<bool> Function(
@@ -35,7 +36,7 @@ final class ManagedServiceInstaller {
        isWindows = isWindows ?? Platform.isWindows,
        _isAdministrator = isAdministrator ?? _defaultIsAdministrator,
        _requestElevation = requestElevation ?? _defaultElevation,
-       _runElevated = runElevated ?? _defaultRun,
+       _runElevated = runElevated ?? runAiGuardChild,
        _fileExists = fileExists ?? ((path) => File(path).exists()),
        _delay = delay ?? ((duration) => Future<void>.delayed(duration));
 
@@ -148,14 +149,4 @@ final class ManagedServiceInstaller {
       malloc.free(params);
     }
   }
-
-  static Future<ProcessResult> _defaultRun(
-    String executable,
-    List<String> arguments,
-  ) => Process.run(
-    executable,
-    arguments,
-    runInShell: false,
-    includeParentEnvironment: false,
-  );
 }

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'child_process.dart';
 import 'model.dart';
 
 /// Injectable process boundary for tests. Production always uses an absolute
@@ -22,7 +23,7 @@ class AiGuardBridge {
   }) : _applicationExecutable =
            applicationExecutable ?? Platform.resolvedExecutable,
        _isWindows = isWindows ?? Platform.isWindows,
-       _startProcess = startProcess ?? _start,
+       _startProcess = startProcess ?? startAiGuardChild,
        _fileExists = fileExists ?? ((path) => File(path).exists());
 
   final String _applicationExecutable;
@@ -134,15 +135,6 @@ class AiGuardBridge {
       await stderrSubscription?.cancel();
     }
   }
-
-  static Future<Process> _start(String executable, List<String> arguments) =>
-      Process.start(
-        executable,
-        arguments,
-        runInShell: false,
-        includeParentEnvironment: false,
-        mode: ProcessStartMode.normal,
-      );
 
   static AiGuardSnapshot _unavailable(AiGuardAvailability availability) =>
       AiGuardSnapshot(availability: availability);

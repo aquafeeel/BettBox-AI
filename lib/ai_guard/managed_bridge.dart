@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'bridge.dart' show AiGuardProcessStarter;
+import 'child_process.dart';
 import 'config_transaction.dart';
 
 typedef ManagedGuardTransport = Future<Map<String, Object?>> Function(
@@ -134,7 +135,7 @@ class ManagedGuardBridge implements GuardedConfigBackend {
   }) : _applicationExecutable =
            applicationExecutable ?? Platform.resolvedExecutable,
        _isWindows = isWindows ?? Platform.isWindows,
-       _startProcess = startProcess ?? _start,
+       _startProcess = startProcess ?? startAiGuardChild,
        _fileExists = fileExists ?? ((path) => File(path).exists());
 
   final String _applicationExecutable;
@@ -413,13 +414,4 @@ class ManagedGuardBridge implements GuardedConfigBackend {
       await errSub?.cancel();
     }
   }
-
-  static Future<Process> _start(String file, List<String> args) =>
-      Process.start(
-        file,
-        args,
-        runInShell: false,
-        includeParentEnvironment: false,
-        mode: ProcessStartMode.normal,
-      );
 }

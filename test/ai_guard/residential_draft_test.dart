@@ -8,6 +8,29 @@ import 'package:bett_box/views/residential_draft.dart';
 import 'fixed_route_test.dart' show baseConfig;
 
 void main() {
+  testWidgets('an unreadable status does not claim the service is absent', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: ResidentialDraftView(
+              loadBase: () async => baseConfig(),
+              bridge: ManagedGuardBridge(
+                transport: (_) async => throw const ManagedGuardException(),
+              ),
+              autoRefresh: false,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('暂时无法读取保护服务状态'), findsOneWidget);
+    expect(find.textContaining('服务尚未安装'), findsNothing);
+  });
+
   Future<void> showNotifications(
     WidgetTester tester,
     ManagedGuardBridge bridge, {

@@ -453,7 +453,7 @@ class _ResidentialDraftViewState extends State<ResidentialDraftView> {
     if (!_status.online) {
       return _status.enrolled
           ? '保护服务离线。已登记软件应保持断网，请先恢复保护服务。'
-          : '服务尚未安装。首次开启时会请求管理员确认。';
+          : '暂时无法读取保护服务状态。请刷新重试，首次开启时会检查安装并请求管理员确认。';
     }
     if (_status.phase == 'active' && _status.active) {
       return '已登记程序的固定出口已核验 · ${_status.expectedIp} · ${_status.programPaths.length} 个程序路径';
