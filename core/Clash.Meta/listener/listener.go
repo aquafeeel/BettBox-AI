@@ -447,6 +447,14 @@ func ReCreateMixed(port int, tunnel C.Tunnel) {
 	var err error
 	defer func() {
 		if err != nil {
+			if mixedListener != nil {
+				_ = mixedListener.Close()
+				mixedListener = nil
+			}
+			if mixedUDPLister != nil {
+				_ = mixedUDPLister.Close()
+				mixedUDPLister = nil
+			}
 			log.Errorln("Start Mixed(http+socks) server error: %s", err.Error())
 		}
 	}()
@@ -481,15 +489,18 @@ func ReCreateMixed(port int, tunnel C.Tunnel) {
 		return
 	}
 
-	mixedListener, err = mixed.New(addr, tunnel)
-	if err != nil {
-		return
+	if !shouldTCPIgnore {
+		mixedListener, err = mixed.New(addr, tunnel)
+		if err != nil {
+			return
+		}
 	}
 
-	mixedUDPLister, err = socks.NewUDP(addr, tunnel)
-	if err != nil {
-		mixedListener.Close()
-		return
+	if !shouldUDPIgnore {
+		mixedUDPLister, err = socks.NewUDP(addr, tunnel)
+		if err != nil {
+			return
+		}
 	}
 
 	log.Infoln("Mixed(http+socks) proxy listening at: %s", mixedListener.Address())
@@ -681,7 +692,7 @@ func GetPorts() *Ports {
 		ports.TProxyPort = port
 	}
 
-	if mixedListener != nil {
+	if mixedListener != nil && mixedUDPLister != nil {
 		_, portStr, _ := net.SplitHostPort(mixedListener.Address())
 		port, _ := strconv.Atoi(portStr)
 		ports.MixedPort = port
