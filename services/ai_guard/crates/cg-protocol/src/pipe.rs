@@ -37,6 +37,9 @@ pub enum ErrorCode {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum PipeRequest {
     GetManagedStatus,
+    PrepareManagedLaunch {
+        program_path: String,
+    },
     GuardedBegin {
         request: crate::managed::GuardedConfigRequest,
     },

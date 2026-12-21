@@ -218,6 +218,7 @@ impl<D: ManagedDriver> ManagedActor<D> {
         let before = self.engine.status();
         let response=match req {
             PipeRequest::GetManagedStatus=>PipeResponse::ManagedStatus{state:self.status()},
+            PipeRequest::PrepareManagedLaunch{program_path}=>self.engine.prepare_launch(&program_path).map(|state|PipeResponse::ManagedStatus{state}).unwrap_or_else(Self::error),
             PipeRequest::GuardedBegin{request}=>self.engine.begin(request).map(|receipt|PipeResponse::GuardedReceipt{receipt}).unwrap_or_else(Self::error),
             PipeRequest::GuardedApply{receipt}=>self.engine.apply(&receipt).map(|receipt|PipeResponse::GuardedReceipt{receipt}).unwrap_or_else(Self::error),
             PipeRequest::GuardedCommit{receipt}=>self.engine.verify_and_commit(&receipt).map(|receipt|PipeResponse::GuardedReceipt{receipt}).unwrap_or_else(Self::error),
@@ -250,6 +251,7 @@ impl<D: ManagedDriver> CoordinatorActor for ManagedActor<D> {
                 let managed = matches!(
                     req,
                     PipeRequest::GetManagedStatus
+                        | PipeRequest::PrepareManagedLaunch { .. }
                         | PipeRequest::GuardedBegin { .. }
                         | PipeRequest::GuardedApply { .. }
                         | PipeRequest::GuardedCommit { .. }

@@ -30,3 +30,15 @@
 
 - [GetNamedPipeServerProcessId](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getnamedpipeserverprocessid) 读取当前命名管道实例的服务端进程号。
 - [QueryServiceStatusEx](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-queryservicestatusex) 读取 SCM 最近收到的状态。启动和停止待定阶段的 PID 不能作为已就绪身份使用，本实现只接受运行状态。
+
+## 隔离启动前核验
+
+`prepare_managed_launch` 只接受一个已登记的程序路径，不接受命令参数、任意容器名称、SID 或可执行的服务端命令。调用方必须属于当前交互会话。此接口允许普通权限调用，配置事务和通知凭证修改仍须管理员批准。
+
+服务要求当前事务为已核验的 active 状态，再检查核心身份及 WFP 基础规则，为固定的 `BettBoxAI.Guarded.v1` 身份添加本机回环例外，随后重新检查核心、规则和固定住宅出口。任何阶段失败或超过 12 秒预算都进入故障阻断并停止旧核心。此操作不会解除整机、其他程序或其他容器的规则。
+
+回环例外通过系统目录的 `CheckNetIsolation.exe` 按固定 SID 单独添加，并用 `NetworkIsolationGetAppContainerConfig` 读回。它不会提交替换整张例外列表的请求。Windows 将此机制标为调试用途，真实应用兼容性仍须验收。
+
+该接口只完成服务端准备，不能把一个已经运行的普通进程转换为应用容器。用户会话中的容器创建、程序启动及退出清理仍需独立验证，当前不作为生产隔离启动入口交付。
+
+- [NetworkIsolationGetAppContainerConfig](https://learn.microsoft.com/en-us/windows/win32/api/networkisolation/nf-networkisolation-networkisolationgetappcontainerconfig) 用于读取回环例外。实现按文档释放每个 SID 和返回数组。

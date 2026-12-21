@@ -462,6 +462,7 @@ pub fn parse_managed_input(bytes: &[u8]) -> Result<PipeRequest, String> {
     if !matches!(
         request,
         PipeRequest::GetManagedStatus
+            | PipeRequest::PrepareManagedLaunch { .. }
             | PipeRequest::GuardedBegin { .. }
             | PipeRequest::GuardedApply { .. }
             | PipeRequest::GuardedCommit { .. }

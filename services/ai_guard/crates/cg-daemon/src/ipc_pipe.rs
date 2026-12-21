@@ -1506,6 +1506,11 @@ mod tests {
 
     #[test]
     fn session_authorization_and_request_cap_and_overlapped_client_timeout() {
+        let launch = PipeRequest::PrepareManagedLaunch {
+            program_path: r"C:\Apps\agent.exe".into(),
+        };
+        assert!(!is_readonly_pipe_request(&launch));
+        assert!(!requires_elevated_caller(&launch));
         assert!(is_readonly_pipe_request(&PipeRequest::GetSnapshot));
         assert!(is_readonly_pipe_request(&PipeRequest::CheckLaunchGate {
             agent_id: None

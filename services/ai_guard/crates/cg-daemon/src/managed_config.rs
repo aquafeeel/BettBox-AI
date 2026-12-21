@@ -87,6 +87,10 @@ pub trait ManagedDriver: Send + 'static {
     fn probe(&mut self) -> Result<String, String>;
     fn commit_core(&mut self) -> Result<CoreProof, String>;
     fn release(&mut self, programs: &[String]) -> Result<(), String>;
+    /// Enables only the fixed package's loopback access after policy readback.
+    fn prepare_isolation(&mut self) -> Result<(), String> {
+        Err("Managed application isolation is unavailable".into())
+    }
     fn lab_build(&self) -> bool;
 }
 
@@ -533,6 +537,47 @@ impl<D: ManagedDriver> ManagedConfigEngine<D> {
         Ok(())
     }
 
+    /// Revalidates service-owned policy without executing a caller command.
+    /// Existing applications keep their current policy throughout this check.
+    pub fn prepare_launch(&mut self, program: &str) -> Result<ManagedGuardStatus, String> {
+        let record = self.record.as_ref().ok_or("No managed transaction")?;
+        if record.phase != RecordPhase::Active
+            || !self.core_verified
+            || !record
+                .programs
+                .iter()
+                .any(|path| path.eq_ignore_ascii_case(program))
+        {
+            return Err("Launch requires an active route and an enrolled executable".into());
+        }
+        let programs = record.programs.clone();
+        let expected = record.request.expected_ip.clone();
+        let start = self.driver.now_millis();
+        let result = (|| {
+            let proof = self.driver.read_core()?;
+            self.check_proof(&proof, true)?;
+            self.driver.verify_policy(&programs, false)?;
+            self.deadline(start)?;
+            self.driver.prepare_isolation()?;
+            self.deadline(start)?;
+            let proof = self.driver.read_core()?;
+            self.check_proof(&proof, true)?;
+            self.driver.verify_policy(&programs, false)?;
+            let observed = self.driver.probe()?;
+            self.observed_ip = Some(observed.clone());
+            self.checked_at = Some(crate::protocol::now_unix_secs());
+            if observed != expected {
+                return Err("Residential exit changed during launch preparation".into());
+            }
+            self.deadline(start)?;
+            Ok(self.status())
+        })();
+        result.map_err(|_: String| {
+            self.fail_closed(true);
+            "Protected launch could not be verified. Applications remain held".into()
+        })
+    }
+
     pub fn cancel(&mut self, request_id: &str) -> Result<GuardedConfigHoldReceipt, String> {
         if !valid_hex(request_id)
             || self
@@ -787,8 +832,62 @@ mod tests {
             self.held = false;
             Ok(())
         }
+        fn prepare_isolation(&mut self) -> Result<(), String> {
+            self.step("prepare_isolation")
+        }
         fn lab_build(&self) -> bool {
             false
+        }
+    }
+
+    #[test]
+    fn managed_launch_rechecks_the_active_route_before_preparing_loopback() {
+        let (mut engine, receipt) = applied_engine();
+        assert!(engine.prepare_launch(r"C:\Lab\Protected.exe").is_err());
+        engine.verify_and_commit(&receipt).unwrap();
+        engine.driver.events.clear();
+        assert!(engine.prepare_launch(r"C:\Lab\Unknown.exe").is_err());
+        assert!(engine.driver.events.is_empty());
+        let state = engine.prepare_launch(r"c:\lab\PROTECTED.exe").unwrap();
+        assert_eq!(state.phase, "active");
+        assert!(state.core_verified && !state.blocked_verified);
+        assert_eq!(
+            engine.driver.events,
+            [
+                "read",
+                "verify_active",
+                "prepare_isolation",
+                "read",
+                "verify_active",
+                "probe"
+            ]
+        );
+    }
+
+    #[test]
+    fn managed_launch_failure_or_deadline_holds_and_stops_the_old_core() {
+        for failure in [
+            "read",
+            "verify_active",
+            "prepare_isolation",
+            "probe",
+            "wrong_exit",
+            "deadline",
+        ] {
+            let (mut engine, receipt) = applied_engine();
+            engine.verify_and_commit(&receipt).unwrap();
+            engine.driver.events.clear();
+            match failure {
+                "wrong_exit" => engine.driver.observed = Some("8.8.4.4".into()),
+                "deadline" => engine.driver.delayed = Some("prepare_isolation"),
+                _ => engine.driver.fail_at = Some(failure),
+            }
+            let error = engine.prepare_launch(r"C:\Lab\Protected.exe").unwrap_err();
+            assert!(!error.contains("SECRET"));
+            assert!(engine.driver.held, "{failure}");
+            assert!(engine.driver.core.is_none(), "{failure}");
+            assert!(!engine.status().core_verified, "{failure}");
+            assert!(!engine.driver.events.iter().any(|event| event == "release"));
         }
     }
 

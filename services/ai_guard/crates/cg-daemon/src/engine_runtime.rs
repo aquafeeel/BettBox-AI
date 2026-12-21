@@ -2528,6 +2528,7 @@ impl RealEngineActor {
 
         match req {
             PipeRequest::GetManagedStatus
+            | PipeRequest::PrepareManagedLaunch { .. }
             | PipeRequest::GuardedBegin { .. }
             | PipeRequest::GuardedApply { .. }
             | PipeRequest::GuardedCommit { .. }

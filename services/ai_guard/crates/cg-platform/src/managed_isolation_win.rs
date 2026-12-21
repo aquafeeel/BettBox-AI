@@ -53,6 +53,12 @@ pub fn verify(held: bool) -> PlatformResult<()> {
     native::verify(held)
 }
 
+/// Grants the fixed package access to loopback only after verifying its base
+/// WFP restrictions. No other loopback exemption is replaced or removed.
+pub fn enable_loopback() -> PlatformResult<()> {
+    native::enable_loopback()
+}
+
 #[cfg(not(windows))]
 mod native {
     use super::*;
@@ -69,6 +75,9 @@ mod native {
     pub(super) fn verify(_: bool) -> PlatformResult<()> {
         synchronize(true)
     }
+    pub(super) fn enable_loopback() -> PlatformResult<()> {
+        identity().map(|_| ())
+    }
 }
 
 #[cfg(windows)]
@@ -82,11 +91,16 @@ mod native {
         Win32::{
             Foundation::{LocalFree, FWP_E_ALREADY_EXISTS, FWP_E_FILTER_NOT_FOUND, HANDLE, HLOCAL},
             NetworkManagement::WindowsFilteringPlatform::*,
+            NetworkManagement::WindowsFirewall::NetworkIsolationGetAppContainerConfig,
             Security::{
                 Authorization::ConvertSidToStringSidW, EqualSid, FreeSid, IsValidSid,
-                PSECURITY_DESCRIPTOR, PSID, SID,
+                PSECURITY_DESCRIPTOR, PSID, SID, SID_AND_ATTRIBUTES,
             },
-            System::Rpc::RPC_C_AUTHN_WINNT,
+            System::{
+                Memory::{GetProcessHeap, HeapFree, HEAP_FLAGS},
+                Rpc::RPC_C_AUTHN_WINNT,
+                SystemInformation::GetSystemDirectoryW,
+            },
         },
     };
 
@@ -172,6 +186,117 @@ mod native {
             profile_name: MANAGED_ISOLATION_PROFILE,
             package_sid: value,
         })
+    }
+
+    struct LoopbackConfig {
+        count: u32,
+        entries: *mut SID_AND_ATTRIBUTES,
+        heap: HANDLE,
+    }
+    impl Drop for LoopbackConfig {
+        fn drop(&mut self) {
+            if self.entries.is_null() {
+                return;
+            }
+            unsafe {
+                for index in 0..self.count as usize {
+                    let sid = (*self.entries.add(index)).Sid;
+                    if !sid.is_invalid() {
+                        let _ = HeapFree(self.heap, HEAP_FLAGS(0), Some(sid.0));
+                    }
+                }
+                let _ = HeapFree(self.heap, HEAP_FLAGS(0), Some(self.entries.cast()));
+            }
+        }
+    }
+
+    fn loopback_contains(sid: PSID) -> PlatformResult<bool> {
+        let mut config = LoopbackConfig {
+            count: 0,
+            entries: ptr::null_mut(),
+            heap: unsafe { GetProcessHeap() }
+                .map_err(|_| PlatformError::Io("Cannot read the process heap".into()))?,
+        };
+        check(
+            unsafe {
+                NetworkIsolationGetAppContainerConfig(&mut config.count, &mut config.entries)
+            },
+            "Read managed loopback configuration",
+        )?;
+        if config.count > 65_536 || (config.count != 0 && config.entries.is_null()) {
+            return Err(PlatformError::Io(
+                "Invalid loopback configuration size".into(),
+            ));
+        }
+        for index in 0..config.count as usize {
+            let candidate = unsafe { (*config.entries.add(index)).Sid };
+            if !candidate.is_invalid()
+                && unsafe { IsValidSid(candidate).as_bool() }
+                && unsafe { EqualSid(candidate, sid).is_ok() }
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(super) fn enable_loopback() -> PlatformResult<()> {
+        use std::{
+            os::windows::process::CommandExt,
+            process::{Command, Stdio},
+            time::{Duration, Instant},
+        };
+        // Loopback remains constrained by the persistent fixed-SID WFP base.
+        verify(false)?;
+        let sid = Sid::derive()?;
+        if loopback_contains(sid.0)? {
+            return Ok(());
+        }
+        let mut system = [0u16; 32_768];
+        let length = unsafe { GetSystemDirectoryW(Some(&mut system)) } as usize;
+        if length == 0 || length >= system.len() {
+            return Err(PlatformError::Io(
+                "Cannot locate the system directory".into(),
+            ));
+        }
+        let executable = std::path::PathBuf::from(
+            String::from_utf16(&system[..length])
+                .map_err(|_| PlatformError::Io("Invalid system directory".into()))?,
+        )
+        .join("CheckNetIsolation.exe");
+        let identity = identity()?;
+        let mut child = Command::new(executable)
+            .args([
+                "LoopbackExempt",
+                "-a",
+                &format!("-p={}", identity.package_sid),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .map_err(|_| PlatformError::Io("Cannot configure managed loopback access".into()))?;
+        let started = Instant::now();
+        let successful = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status.success(),
+                Ok(None) if started.elapsed() < Duration::from_secs(5) => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+            }
+        };
+        if !successful || !loopback_contains(sid.0)? {
+            return Err(PlatformError::Io(
+                "Managed loopback access was not verified".into(),
+            ));
+        }
+        verify(false)
     }
 
     struct Engine(HANDLE);

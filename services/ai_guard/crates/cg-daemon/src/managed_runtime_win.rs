@@ -247,6 +247,9 @@ impl NativeManagedDriver {
 }
 
 impl ManagedDriver for NativeManagedDriver {
+    fn prepare_isolation(&mut self) -> Result<(), String> {
+        managed_isolation_win::enable_loopback().map_err(|_| error())
+    }
     fn prepare_unenrolled(&mut self) -> Result<(), String> {
         self.prepare_core().map(|_| ())
     }
