@@ -68,7 +68,7 @@ function Invoke-BettBoxManagedUserLaunchAcceptance {
                 Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned -Force
             }
         }
-        foreach ($name in 'Invoke-LabProcess.ps1', 'Invoke-LabUserProcess.ps1', 'Managed-LabHelpers.ps1') { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination ('C:\BettBox-AI-Acceptance\Tools\' + $name) -ToSession $pro -Force }
+        foreach ($name in 'Invoke-LabProcess.ps1', 'Invoke-LabUserProcess.ps1', 'ManagedUserDesktop.cs', 'Managed-LabHelpers.ps1') { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination ('C:\BettBox-AI-Acceptance\Tools\' + $name) -ToSession $pro -Force }
         foreach ($name in 'Invoke-LabCore.ps1', 'managed-receiver.ps1') { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination ('C:\BettBox-AI-Lab\Tools\' + $name) -ToSession $rcv -Force }
         $result.initial_status = Invoke-Command -Session $pro -ArgumentList $ExpectedSourceCommit, $bundle.Manifest.sha256 -ScriptBlock {
             param($commit, $hashes)

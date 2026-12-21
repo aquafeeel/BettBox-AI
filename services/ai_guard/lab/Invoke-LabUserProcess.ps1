@@ -66,10 +66,12 @@ function Invoke-BettBoxLabUserProcess {
         TMP = ($ProfileDirectory + '\AppData\Local\Temp')
     }.GetEnumerator()) { $info.EnvironmentVariables[$entry.Key] = $entry.Value }
     if ($LabWorkspace) { $info.EnvironmentVariables['BETTBOX_AI_LAB_WORKSPACE'] = $LabWorkspace }
-    $process = New-Object Diagnostics.Process
-    $process.StartInfo = $info
+    if (-not ('BettBoxAILabUserDesktop' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'ManagedUserDesktop.cs') }
+    $desktop = $null
+    $process = $null
     try {
-        if (-not $process.Start()) { throw 'Could not start the disposable ordinary-user process' }
+        $desktop = [BettBoxAILabUserDesktop]::Start($info, [string]$account.SID)
+        $process = $desktop.Process
         $stdout = $process.StandardOutput.ReadToEndAsync()
         $stderr = $process.StandardError.ReadToEndAsync()
         if ($InputText) {
@@ -91,5 +93,8 @@ function Invoke-BettBoxLabUserProcess {
             Stdout = $stdout.GetAwaiter().GetResult()
             Stderr = $stderr.GetAwaiter().GetResult()
         }
-    } finally { $process.Dispose() }
+    } finally {
+        if ($process) { $process.Dispose() }
+        if ($desktop) { $desktop.Dispose() }
+    }
 }
