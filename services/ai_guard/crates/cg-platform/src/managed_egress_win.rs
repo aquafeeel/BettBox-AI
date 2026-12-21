@@ -9,12 +9,13 @@ use crate::traits::{PlatformError, PlatformResult};
 pub const MANAGED_PROXY_PORT: u16 = 17890;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 enum Kind {
-    NonLoopbackV4,
-    OtherPortV4,
-    NonTcpV4,
-    AllV6,
-    HoldV4,
+    NonLoopbackV4 = 0,
+    OtherPortV4 = 1,
+    NonTcpV4 = 2,
+    AllV6 = 3,
+    HoldV4 = 4,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,8 +114,12 @@ mod native {
         },
     };
 
-    const PROVIDER: GUID = GUID::from_u128(0x176ca9cc_635d_4663_a9ad_c8729081d41c);
-    const SUBLAYER: GUID = GUID::from_u128(0x5908e8d1_751d_4abf_8c63_b621a686a4eb);
+    const LEGACY_PROVIDER: GUID = GUID::from_u128(0x176ca9cc_635d_4663_a9ad_c8729081d41c);
+    const LEGACY_SUBLAYER: GUID = GUID::from_u128(0x5908e8d1_751d_4abf_8c63_b621a686a4eb);
+    const PROVIDER: GUID = GUID::from_u128(0x9ec8a6c3_c1b7_4254_a70c_c8684e6fd312);
+    const SUBLAYER: GUID = GUID::from_u128(0xd56471f8_fa6e_44b1_88c4_9648d2998c09);
+    const SUBLAYER_WEIGHT: u16 = 0x7ffe;
+    const SERVICE: &str = "BettBoxAIGuardService";
 
     fn check(code: u32, context: &str) -> PlatformResult<()> {
         if code == 0 {
@@ -204,10 +209,18 @@ mod native {
     }
 
     fn key(spec: &Spec) -> GUID {
+        versioned_key(spec, false)
+    }
+
+    fn versioned_key(spec: &Spec, legacy: bool) -> GUID {
         let normalized =
             crate::firewall_com::normalize_program_path(&spec.program.to_string_lossy());
         let mut hash = Sha256::new();
-        hash.update(b"BettBoxAI managed WFP v1\0");
+        hash.update(if legacy {
+            b"BettBoxAI managed WFP v1\0"
+        } else {
+            b"BettBoxAI managed WFP v2\0"
+        });
         hash.update(normalized.as_bytes());
         hash.update([spec.kind as u8]);
         let digest = hash.finalize();
@@ -290,6 +303,7 @@ mod native {
 
     fn ensure_container(engine: &Engine) -> PlatformResult<()> {
         let mut name: Vec<u16> = "BettBox AI managed protection\0".encode_utf16().collect();
+        let mut service: Vec<u16> = SERVICE.encode_utf16().chain(Some(0)).collect();
         let mut provider = PROVIDER;
         unsafe {
             let value = FWPM_PROVIDER0 {
@@ -299,6 +313,7 @@ mod native {
                     ..Default::default()
                 },
                 flags: FWPM_PROVIDER_FLAG_PERSISTENT,
+                serviceName: PWSTR(service.as_mut_ptr()),
                 ..Default::default()
             };
             let code = FwpmProviderAdd0(engine.0, &value, PSECURITY_DESCRIPTOR::default());
@@ -313,12 +328,63 @@ mod native {
                 },
                 flags: FWPM_SUBLAYER_FLAG_PERSISTENT,
                 providerKey: &mut provider,
-                weight: 0x7fff,
+                weight: SUBLAYER_WEIGHT,
                 ..Default::default()
             };
             let code = FwpmSubLayerAdd0(engine.0, &sublayer, PSECURITY_DESCRIPTOR::default());
             if code != FWP_E_ALREADY_EXISTS.0 as u32 {
                 check(code, "Create managed WFP sublayer")?;
+            }
+        }
+        verify_container(engine)
+    }
+
+    fn validate_provider(value: &FWPM_PROVIDER0) -> PlatformResult<()> {
+        if value.providerKey == PROVIDER
+            && value.flags & FWPM_PROVIDER_FLAG_PERSISTENT != 0
+            && value.flags & FWPM_PROVIDER_FLAG_DISABLED == 0
+            && !value.serviceName.is_null()
+            && unsafe { value.serviceName.to_string() }.ok().as_deref() == Some(SERVICE)
+        {
+            Ok(())
+        } else {
+            Err(PlatformError::Io(
+                "Managed WFP provider is disabled or has a different service identity".into(),
+            ))
+        }
+    }
+
+    fn verify_container(engine: &Engine) -> PlatformResult<()> {
+        unsafe {
+            let mut value = ptr::null_mut();
+            check(
+                FwpmProviderGetByKey0(engine.0, &PROVIDER, &mut value),
+                "Read managed WFP provider",
+            )?;
+            let provider = Allocation(value);
+            if provider.0.is_null() {
+                return Err(PlatformError::Io("Managed WFP provider is missing".into()));
+            }
+            validate_provider(&*provider.0)?;
+            let mut value = ptr::null_mut();
+            check(
+                FwpmSubLayerGetByKey0(engine.0, &SUBLAYER, &mut value),
+                "Read managed WFP sublayer",
+            )?;
+            let sublayer = Allocation(value);
+            if sublayer.0.is_null() {
+                return Err(PlatformError::Io("Managed WFP sublayer is missing".into()));
+            }
+            let value = &*sublayer.0;
+            if value.subLayerKey != SUBLAYER
+                || value.providerKey.is_null()
+                || *value.providerKey != PROVIDER
+                || value.flags & FWPM_SUBLAYER_FLAG_PERSISTENT == 0
+                || value.weight != SUBLAYER_WEIGHT
+            {
+                return Err(PlatformError::Io(
+                    "Managed WFP sublayer readback did not match".into(),
+                ));
             }
         }
         Ok(())
@@ -328,8 +394,17 @@ mod native {
         engine: &Engine,
         spec: &Spec,
     ) -> PlatformResult<Option<Allocation<FWPM_FILTER0>>> {
+        read_versioned_filter(engine, spec, false)
+    }
+
+    fn read_versioned_filter(
+        engine: &Engine,
+        spec: &Spec,
+        legacy: bool,
+    ) -> PlatformResult<Option<Allocation<FWPM_FILTER0>>> {
         let mut value = ptr::null_mut();
-        let code = unsafe { FwpmFilterGetByKey0(engine.0, &key(spec), &mut value) };
+        let code =
+            unsafe { FwpmFilterGetByKey0(engine.0, &versioned_key(spec, legacy), &mut value) };
         if code == FWP_E_FILTER_NOT_FOUND.0 as u32 {
             return Ok(None);
         }
@@ -374,15 +449,28 @@ mod native {
     }
 
     fn validate_filter(filter: &FWPM_FILTER0, spec: &Spec) -> PlatformResult<()> {
+        validate_versioned_filter(filter, spec, false)
+    }
+
+    fn validate_versioned_filter(
+        filter: &FWPM_FILTER0,
+        spec: &Spec,
+        legacy: bool,
+    ) -> PlatformResult<()> {
         let app = app_id(spec)?;
         let expected = conditions(spec, app.0);
-        let valid = filter.filterKey == key(spec)
+        let provider = if legacy { LEGACY_PROVIDER } else { PROVIDER };
+        let sublayer = if legacy { LEGACY_SUBLAYER } else { SUBLAYER };
+        let valid = filter.filterKey == versioned_key(spec, legacy)
             && filter.layerKey == layer(spec)
-            && filter.subLayerKey == SUBLAYER
+            && filter.subLayerKey == sublayer
             && !filter.providerKey.is_null()
-            && unsafe { *filter.providerKey == PROVIDER }
+            && unsafe { *filter.providerKey == provider }
             && filter.action.r#type == FWP_ACTION_BLOCK
             && filter.flags.0 & FWPM_FILTER_FLAG_PERSISTENT.0 != 0
+            && (legacy || filter.flags.0 & FWPM_FILTER_FLAG_DISABLED.0 == 0)
+            && filter.weight.r#type == FWP_UINT8
+            && unsafe { filter.weight.Anonymous.uint8 == 15 }
             && filter.numFilterConditions as usize == expected.len()
             && !filter.filterCondition.is_null();
         if valid {
@@ -460,13 +548,18 @@ mod native {
                     kind: Kind::HoldV4,
                     ..spec.clone()
                 };
-                if let Some(filter) = read_filter(&engine, &hold)? {
-                    validate_filter(unsafe { &*filter.0 }, &hold)?;
-                    unsafe {
-                        check(
-                            FwpmFilterDeleteByKey0(engine.0, &key(&hold)),
-                            "Release managed application hold",
-                        )?;
+                // A legacy hold can only be removed inside this transaction
+                // after the enabled v2 base policy has passed readback. Base
+                // filters and provider containers are retained unchanged.
+                for legacy in [false, true] {
+                    if let Some(filter) = read_versioned_filter(&engine, &hold, legacy)? {
+                        validate_versioned_filter(unsafe { &*filter.0 }, &hold, legacy)?;
+                        unsafe {
+                            check(
+                                FwpmFilterDeleteByKey0(engine.0, &versioned_key(&hold, legacy)),
+                                "Release exact managed application hold",
+                            )?;
+                        }
                     }
                 }
             }
@@ -477,6 +570,7 @@ mod native {
 
     pub(super) fn verify(specs: &[Spec], held: bool) -> PlatformResult<()> {
         let engine = Engine::open()?;
+        verify_container(&engine)?;
         for spec in specs {
             let filter = read_filter(&engine, spec)?
                 .ok_or_else(|| PlatformError::Io("Managed WFP policy is incomplete".into()))?;
@@ -484,22 +578,155 @@ mod native {
         }
         if !held {
             for spec in specs.iter().filter(|s| s.kind == Kind::NonLoopbackV4) {
-                if read_filter(
-                    &engine,
-                    &Spec {
-                        kind: Kind::HoldV4,
-                        ..spec.clone()
-                    },
-                )?
-                .is_some()
-                {
-                    return Err(PlatformError::Io(
-                        "Managed application is still held".into(),
-                    ));
+                let hold = Spec {
+                    kind: Kind::HoldV4,
+                    ..spec.clone()
+                };
+                for legacy in [false, true] {
+                    if read_versioned_filter(&engine, &hold, legacy)?.is_some() {
+                        return Err(PlatformError::Io(
+                            "Managed application is still held".into(),
+                        ));
+                    }
                 }
             }
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn disabled_or_reweighted_filters_cannot_confirm_protection() {
+            let file = tempfile::Builder::new().suffix(".exe").tempfile().unwrap();
+            let spec = Spec {
+                program: file.path().to_path_buf(),
+                kind: Kind::HoldV4,
+                port: MANAGED_PROXY_PORT,
+            };
+            let app = app_id(&spec).unwrap();
+            let mut conditions = conditions(&spec, app.0);
+            let mut provider = PROVIDER;
+            let mut filter = FWPM_FILTER0 {
+                filterKey: key(&spec),
+                providerKey: &mut provider,
+                layerKey: layer(&spec),
+                subLayerKey: SUBLAYER,
+                flags: FWPM_FILTER_FLAG_PERSISTENT,
+                weight: FWP_VALUE0 {
+                    r#type: FWP_UINT8,
+                    Anonymous: FWP_VALUE0_0 { uint8: 15 },
+                },
+                numFilterConditions: conditions.len() as u32,
+                filterCondition: conditions.as_mut_ptr(),
+                action: FWPM_ACTION0 {
+                    r#type: FWP_ACTION_BLOCK,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            assert!(validate_filter(&filter, &spec).is_ok());
+            filter.flags |= FWPM_FILTER_FLAG_DISABLED;
+            assert!(validate_filter(&filter, &spec).is_err());
+            filter.flags = FWPM_FILTER_FLAG_PERSISTENT;
+            filter.weight.Anonymous.uint8 = 0;
+            assert!(validate_filter(&filter, &spec).is_err());
+        }
+
+        #[test]
+        fn provider_must_be_enabled_and_bound_to_the_product_service() {
+            let mut name: Vec<u16> = SERVICE.encode_utf16().chain(Some(0)).collect();
+            let mut wrong: Vec<u16> = "AnotherService\0".encode_utf16().collect();
+            let mut value = FWPM_PROVIDER0 {
+                providerKey: PROVIDER,
+                flags: FWPM_PROVIDER_FLAG_PERSISTENT,
+                serviceName: PWSTR(name.as_mut_ptr()),
+                ..Default::default()
+            };
+            assert!(validate_provider(&value).is_ok());
+            value.flags |= FWPM_PROVIDER_FLAG_DISABLED;
+            assert!(validate_provider(&value).is_err());
+            value.flags = 0;
+            assert!(validate_provider(&value).is_err());
+            value.flags = FWPM_PROVIDER_FLAG_PERSISTENT;
+            value.serviceName = PWSTR::null();
+            assert!(validate_provider(&value).is_err());
+            value.serviceName = PWSTR(wrong.as_mut_ptr());
+            assert!(validate_provider(&value).is_err());
+            value.serviceName = PWSTR(name.as_mut_ptr());
+            value.providerKey = LEGACY_PROVIDER;
+            assert!(validate_provider(&value).is_err());
+        }
+
+        #[test]
+        fn legacy_hold_validation_cannot_be_used_to_confirm_current_protection() {
+            let file = tempfile::Builder::new().suffix(".exe").tempfile().unwrap();
+            let spec = Spec {
+                program: file.path().to_path_buf(),
+                kind: Kind::HoldV4,
+                port: MANAGED_PROXY_PORT,
+            };
+            let app = app_id(&spec).unwrap();
+            let mut conditions = conditions(&spec, app.0);
+            let mut provider = LEGACY_PROVIDER;
+            let mut filter = FWPM_FILTER0 {
+                filterKey: versioned_key(&spec, true),
+                providerKey: &mut provider,
+                layerKey: layer(&spec),
+                subLayerKey: LEGACY_SUBLAYER,
+                flags: FWPM_FILTER_FLAG_PERSISTENT | FWPM_FILTER_FLAG_DISABLED,
+                weight: FWP_VALUE0 {
+                    r#type: FWP_UINT8,
+                    Anonymous: FWP_VALUE0_0 { uint8: 15 },
+                },
+                numFilterConditions: conditions.len() as u32,
+                filterCondition: conditions.as_mut_ptr(),
+                action: FWPM_ACTION0 {
+                    r#type: FWP_ACTION_BLOCK,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            assert!(validate_versioned_filter(&filter, &spec, true).is_ok());
+            assert!(validate_filter(&filter, &spec).is_err());
+            filter.action.r#type = FWP_ACTION_PERMIT;
+            assert!(validate_versioned_filter(&filter, &spec, true).is_err());
+            filter.action.r#type = FWP_ACTION_BLOCK;
+            filter.numFilterConditions = 0;
+            assert!(validate_versioned_filter(&filter, &spec, true).is_err());
+            filter.numFilterConditions = conditions.len() as u32;
+            let different = Spec {
+                program: PathBuf::from(r"C:\Windows\System32\cmd.exe"),
+                ..spec.clone()
+            };
+            assert!(validate_versioned_filter(&filter, &different, true).is_err());
+            let different = Spec {
+                kind: Kind::NonLoopbackV4,
+                ..spec.clone()
+            };
+            assert!(validate_versioned_filter(&filter, &different, true).is_err());
+        }
+
+        #[test]
+        fn migration_keys_are_distinct_stable_and_bound_to_each_kind() {
+            let paths = [PathBuf::from(r"C:\Lab\Protected.exe")];
+            let specs = specs(&paths, true).unwrap();
+            let mut keys = std::collections::BTreeSet::new();
+            for spec in specs {
+                assert_ne!(key(&spec), versioned_key(&spec, true));
+                assert!(keys.insert(key(&spec).to_u128()));
+                assert!(keys.insert(versioned_key(&spec, true).to_u128()));
+                let equivalent = Spec {
+                    program: PathBuf::from(r"c:\lab\protected.EXE"),
+                    ..spec.clone()
+                };
+                assert_eq!(key(&spec), key(&equivalent));
+                assert_eq!(versioned_key(&spec, true), versioned_key(&equivalent, true));
+            }
+            assert_eq!(keys.len(), 10);
+        }
     }
 }
 
