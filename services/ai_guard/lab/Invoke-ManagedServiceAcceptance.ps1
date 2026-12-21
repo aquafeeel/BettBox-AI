@@ -328,6 +328,17 @@ function Invoke-BettBoxManagedServiceAcceptance {
         Initialize-ManagedLabSession
         $result.initial_service = Wait-ManagedLabOnline
         $enrolled = $true
+        $result.initial_runtime_prepared = Invoke-Command -Session $pro -ArgumentList $bundle.Manifest.sha256.'BettBoxAIGuardedCore.exe' -ScriptBlock {
+            param($expectedHash)
+            $runtime = 'C:\ProgramData\BettBoxAI-Guard\managed\runtime\BettBoxAIGuardedCore.exe'
+            if (-not (Test-Path -LiteralPath $runtime -PathType Leaf)) { throw 'Runtime core was not staged before the first guarded request' }
+            $hash = (Get-FileHash -LiteralPath $runtime -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($hash -cne $expectedHash) { throw 'The staged runtime core does not match the installed manifest' }
+            if (@(Get-CimInstance Win32_Process -Filter "Name='BettBoxAIGuardedCore.exe'").Count -or
+                @(Get-NetTCPConnection -LocalPort 17890 -State Listen -ErrorAction SilentlyContinue).Count -or
+                @(Get-NetUDPEndpoint -LocalPort 17890 -ErrorAction SilentlyContinue).Count) { throw 'Unconfigured preparation unexpectedly launched a core or occupied its port' }
+            [pscustomobject]@{staged_before_first_transaction=$true;sha256=$hash;bytes=(Get-Item -LiteralPath $runtime).Length;core_running=$false;listener_present=$false}
+        }
         $result.preexisting_listener_conflicts = Invoke-Command -Session $pro -ScriptBlock {
             # Both conflicting sockets must exist before the first reservation.
             $global:ManagedLabConflictSockets = @{}
@@ -485,6 +496,16 @@ function Invoke-BettBoxManagedServiceAcceptance {
         $result.position = $_.InvocationInfo.PositionMessage
         Write-Warning $_.Exception.Message
     } finally {
+        if ($pro -and $proFilesPrepared) {
+            try {
+                Invoke-Command -Session $pro -ScriptBlock {
+                    if ($global:ManagedLabConflictSockets) {
+                        foreach ($socket in @($global:ManagedLabConflictSockets.Values)) { $socket.Dispose() }
+                        $global:ManagedLabConflictSockets = @{}
+                    }
+                }
+            } catch { $result.success = $false; $result.conflict_cleanup_error = $_.Exception.Message }
+        }
         if ($pro -and $enrolled) {
             try {
                 $result.final_hold = Invoke-Command -Session $pro -ArgumentList $request.id -ScriptBlock { param($requestId); Invoke-ManagedLabCli @{op = 'guarded_cancel'; request_id = $requestId} }
@@ -532,14 +553,6 @@ function Invoke-BettBoxManagedServiceAcceptance {
             } catch { $result.success = $false; $result.receiver_error = $_.Exception.Message }
         }
         if ($pro -and $proFilesPrepared -and (Test-Path -LiteralPath $output)) {
-            try {
-                Invoke-Command -Session $pro -ScriptBlock {
-                    if ($global:ManagedLabConflictSockets) {
-                        foreach ($socket in @($global:ManagedLabConflictSockets.Values)) { $socket.Dispose() }
-                        $global:ManagedLabConflictSockets = @{}
-                    }
-                }
-            } catch { $result.success = $false; $result.conflict_cleanup_error = $_.Exception.Message }
             try { Copy-Item -LiteralPath "C:\BettBox-AI-Acceptance\Chain\$id" -Destination (Join-Path $output 'protected') -FromSession $pro -Recurse }
             catch { $result.success = $false; $result.evidence_copy_error = $_.Exception.Message }
         }

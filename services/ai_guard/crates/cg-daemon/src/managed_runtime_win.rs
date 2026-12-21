@@ -247,6 +247,9 @@ impl NativeManagedDriver {
 }
 
 impl ManagedDriver for NativeManagedDriver {
+    fn prepare_unenrolled(&mut self) -> Result<(), String> {
+        self.prepare_core().map(|_| ())
+    }
     fn now_millis(&self) -> u64 {
         self.started.elapsed().as_millis().min(u64::MAX as u128) as u64
     }

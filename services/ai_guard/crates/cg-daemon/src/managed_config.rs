@@ -72,6 +72,9 @@ pub struct CoreProof {
 }
 
 pub trait ManagedDriver: Send + 'static {
+    /// Stages verified assets before exposing an unconfigured service endpoint.
+    /// This operation must not start a core, reserve a port or release policy.
+    fn prepare_unenrolled(&mut self) -> Result<(), String>;
     fn now_millis(&self) -> u64;
     fn validate_programs(&self, programs: &[String]) -> Result<(), String>;
     fn persist(&mut self, record: &ManagedRecord) -> Result<(), String>;
@@ -229,6 +232,10 @@ impl<D: ManagedDriver> ManagedConfigEngine<D> {
             let record = engine.record.as_mut().expect("record");
             record.phase = RecordPhase::Fault;
             engine.driver.persist(record)?;
+        } else {
+            // Large executable staging belongs to service initialization. The
+            // first guarded request retains the same bounded hold deadline.
+            engine.driver.prepare_unenrolled()?;
         }
         Ok(engine)
     }
@@ -709,6 +716,9 @@ mod tests {
         }
     }
     impl ManagedDriver for FakeDriver {
+        fn prepare_unenrolled(&mut self) -> Result<(), String> {
+            self.step("prepare_unenrolled")
+        }
         fn now_millis(&self) -> u64 {
             self.now
         }
@@ -780,6 +790,61 @@ mod tests {
         fn lab_build(&self) -> bool {
             false
         }
+    }
+
+    #[test]
+    fn unenrolled_startup_prepares_assets_before_the_first_transaction() {
+        let driver = FakeDriver {
+            delayed: Some("prepare_unenrolled"),
+            ..FakeDriver::default()
+        };
+        let mut engine = ManagedConfigEngine::new(driver, None, "boot-a".into()).unwrap();
+        assert_eq!(engine.driver.events, ["prepare_unenrolled"]);
+        assert!(engine.driver.record.is_none() && engine.driver.core.is_none());
+        assert!(!engine.status().enrolled && !engine.status().core_verified);
+        assert!(engine.begin(request_fixture()).is_ok());
+        assert_eq!(
+            engine
+                .driver
+                .events
+                .iter()
+                .filter(|e| *e == "prepare_unenrolled")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn unenrolled_preparation_failure_prevents_a_ready_service() {
+        let driver = FakeDriver {
+            fail_at: Some("prepare_unenrolled"),
+            ..FakeDriver::default()
+        };
+        assert!(ManagedConfigEngine::new(driver, None, "boot-a".into()).is_err());
+    }
+
+    #[test]
+    fn recovered_startup_holds_before_staging_and_never_uses_unenrolled_preparation() {
+        let (engine, _) = applied_engine();
+        let record = engine.record.clone();
+        let recovered =
+            ManagedConfigEngine::new(FakeDriver::default(), record, "boot-b".into()).unwrap();
+        assert!(recovered.status().blocked_verified);
+        assert!(!recovered
+            .driver
+            .events
+            .iter()
+            .any(|e| e == "prepare_unenrolled"));
+        let index = |name| {
+            recovered
+                .driver
+                .events
+                .iter()
+                .position(|e| e == name)
+                .unwrap()
+        };
+        assert!(index("machine_hold") < index("hold"));
+        assert!(index("hold") < index("verify_held"));
     }
 
     #[test]
