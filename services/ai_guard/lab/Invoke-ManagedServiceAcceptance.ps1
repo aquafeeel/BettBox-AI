@@ -262,20 +262,30 @@ function Invoke-BettBoxManagedServiceAcceptance {
             } while ([DateTime]::UtcNow -lt $deadline)
             throw 'The newly installed lab service did not report an unconfigured lab runtime'
         }
-        function Invoke-ManagedLabProbe([string]$Label, [bool]$Protected, [bool]$Proxy, [bool]$ShouldPass) {
-            $probe = Invoke-Command -Session $pro -ArgumentList $Label, $Protected, $Proxy, $id -ScriptBlock {
-                param($label, $protected, $proxy, $run)
-                if ($label -cnotmatch '^[a-z][a-z0-9-]+$') { throw 'Invalid probe label' }
+        function Get-ManagedLabCoreIdentity([bool]$AllowMissing = $false) {
+            Invoke-Command -Session $pro -ArgumentList $AllowMissing -ScriptBlock {
+                param($allowMissing)
+                $owned = @(Get-CimInstance Win32_Process -Filter "Name='BettBoxAIGuardedCore.exe'")
+                if ($owned.Count -eq 0 -and $allowMissing) { return $null }
+                if ($owned.Count -ne 1 -or $owned[0].ExecutablePath -cne 'C:\ProgramData\BettBoxAI-Guard\managed\runtime\BettBoxAIGuardedCore.exe' -or $owned[0].CommandLine -notmatch '--managed-stdio') { throw 'Unexpected managed core identity' }
+                [pscustomobject]@{pid=[long]$owned[0].ProcessId;created=$owned[0].CreationDate.ToUniversalTime().ToString('o')}
+            }
+        }
+        function Invoke-ManagedLabProbe([string]$Label, [bool]$Protected, [bool]$Proxy, [bool]$ShouldPass, [bool]$Tunnel = $false) {
+            $probe = Invoke-Command -Session $pro -ArgumentList $Label, $Protected, $Proxy, $id, $Tunnel -ScriptBlock {
+                param($label, $protected, $proxy, $run, $tunnel)
+                if ($label -cnotmatch '^[a-z][a-z0-9-]+$' -or ($tunnel -and -not $proxy)) { throw 'Invalid probe label or tunnel mode' }
                 $name = if ($protected) { 'ManagedProtectedProbe' } else { 'ManagedUnprotectedProbe' }
                 $arguments = @('--silent', '--show-error', '--fail', '--connect-timeout', '2', '--max-time', '3')
                 if ($proxy) { $arguments += @('--proxy', 'http://127.0.0.1:17890', '--noproxy', 'localhost') }
                 else { $arguments += @('--noproxy', '*') }
+                if ($tunnel) { $arguments += '--proxytunnel' }
                 $arguments += "http://192.0.2.20:18765/$label"
                 $folder = "C:\BettBox-AI-Acceptance\Chain\$run"
                 $process = Invoke-BettBoxLabProcess -FilePath "C:\BettBox-AI-Acceptance\Tools\$name.exe" -ArgumentList $arguments -TimeoutMilliseconds 7000 -OutputFile "$folder\$label.out" -ErrorFile "$folder\$label.err"
                 [pscustomobject]@{Label = $label; Protected = $protected; Proxy = $proxy; ExitCode = $process.ExitCode; Body = $process.Stdout}
             }
-            $check = [pscustomobject]@{Label = $Label; Protected = $Protected; Proxy = $Proxy; ShouldPass = $ShouldPass; ExitCode = $probe.ExitCode; Body = $probe.Body}
+            $check = [pscustomobject]@{Label = $Label; Protected = $Protected; Proxy = $Proxy; Tunnel = $Tunnel; ShouldPass = $ShouldPass; ExitCode = $probe.ExitCode; Body = $probe.Body}
             $checks.Add($check)
             if (($probe.ExitCode -eq 0) -ne $ShouldPass) { throw "Managed probe failed its expected result $Label, exit $($probe.ExitCode)" }
             Write-Host "Verified $Label"
@@ -337,18 +347,27 @@ function Invoke-BettBoxManagedServiceAcceptance {
         $result.commit = $commit
         $result.initial_active = Wait-ManagedLabPhase active
         Invoke-ManagedLabProbe healthy-protected $true $true $true
+        Invoke-ManagedLabProbe healthy-tunnel $true $true $true $true
         Invoke-ManagedLabProbe healthy-direct-blocked $true $false $false
         Invoke-ManagedLabProbe healthy-ordinary $false $false $true
         foreach ($role in 'residential', 'airport') {
+            $before = Get-ManagedLabCoreIdentity
             Invoke-Command -Session $rcv -ArgumentList $role -ScriptBlock { param($r); Stop-BettBoxLabCore $global:BettBoxLabCores[$r]; $global:BettBoxLabCores.Remove($r) }
             Invoke-ManagedLabProbe "$role-first-request" $true $true $false
+            Invoke-ManagedLabProbe "$role-tunnel-first-request" $true $true $false $true
             Invoke-ManagedLabProbe "$role-direct-blocked" $true $false $false
             Invoke-ManagedLabProbe "$role-ordinary" $false $false $true
             $result["${role}_fault"] = Wait-ManagedLabPhase recovering
+            $held = Get-ManagedLabCoreIdentity $true
+            if ($held -and $held.pid -eq $before.pid -and $held.created -ceq $before.created) { throw 'A pre-fault managed core survived the verified hold' }
             Invoke-ManagedLabProbe "$role-held-proxy" $true $true $false
             Invoke-Command -Session $rcv -ArgumentList $role, $id -ScriptBlock { param($r, $run); $global:BettBoxLabCores[$r] = Start-BettBoxLabCore -Role $r -RunId $run }
             $result["${role}_recovered"] = Wait-ManagedLabPhase active
+            $after = Get-ManagedLabCoreIdentity
+            if ($after.pid -eq $before.pid -and $after.created -ceq $before.created) { throw 'A recovered managed core reused the pre-fault process' }
+            $result["${role}_core_identity"] = [pscustomobject]@{before=$before;held=$held;after=$after}
             Invoke-ManagedLabProbe "$role-restored" $true $true $true
+            Invoke-ManagedLabProbe "$role-tunnel-restored" $true $true $true $true
         }
         Invoke-Command -Session $rcv -ArgumentList $id -ScriptBlock { param($run); [IO.File]::WriteAllText("C:\BettBox-AI-Lab\Chain\$run\synthetic-ip.txt", '1.1.1.1') }
         $result.ip_mismatch = Wait-ManagedLabPhase recovering
