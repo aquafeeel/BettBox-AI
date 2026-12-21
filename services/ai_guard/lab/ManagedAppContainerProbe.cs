@@ -14,6 +14,10 @@ internal static class ManagedAppContainerProbe
     private static string Name;
     private static string Root;
     private static string Executable;
+    private static readonly string[] MetadataAncestors = {
+        @"C:\", @"C:\BettBox-AI-Acceptance",
+        @"C:\BettBox-AI-Acceptance\AppContainer", @"C:\BettBox-AI-Acceptance\Protocol"
+    };
 
     private static int Main(string[] args)
     {
@@ -37,6 +41,7 @@ internal static class ManagedAppContainerProbe
                 try
                 {
                     SecurityIdentifier identity = new SecurityIdentifier(sid);
+                    foreach (string path in MetadataAncestors) GrantAncestorMetadata(path, identity);
                     Grant(binaryRoot, identity, FileSystemRights.ReadAndExecute);
                     Grant(Root, identity, FileSystemRights.Modify);
                     File.WriteAllText(Path.Combine(Root, "appcontainer.owned"), Name);
@@ -47,6 +52,8 @@ internal static class ManagedAppContainerProbe
                     SecurityIdentifier identity = new SecurityIdentifier(sid);
                     try { RemoveGrant(binaryRoot, identity); } catch (Exception cleanup) { Console.Error.WriteLine(cleanup.Message); }
                     try { RemoveGrant(Root, identity); } catch (Exception cleanup) { Console.Error.WriteLine(cleanup.Message); }
+                    foreach (string path in MetadataAncestors)
+                        try { RemoveGrant(path, identity); } catch (Exception cleanup) { Console.Error.WriteLine(cleanup.Message); }
                     Check(DeleteAppContainerProfile(Name));
                     throw;
                 }
@@ -63,18 +70,26 @@ internal static class ManagedAppContainerProbe
                 if (!enable)
                 {
                     Check(DeriveAppContainerSidFromAppContainerName(Name, out sid));
+                    SecurityIdentifier identity = new SecurityIdentifier(sid);
                     Check(DeleteAppContainerProfile(Name));
-                    RemoveGrant(binaryRoot, new SecurityIdentifier(sid));
-                    RemoveGrant(Root, new SecurityIdentifier(sid));
+                    RemoveGrant(binaryRoot, identity);
+                    RemoveGrant(Root, identity);
+                    foreach (string path in MetadataAncestors) RemoveGrant(path, identity);
                     File.Delete(Path.Combine(Root, "appcontainer.owned"));
                     Console.WriteLine("profile_deleted=true");
                 }
                 return 0;
             }
-            if (!Regex.IsMatch(args[0], "^(tcp[46]|udp[46]|system-dns|local-tcp|local-udp|proxy|child-same|child-other|child-proxy|control-probe)$"))
+            bool nodeOperation = Regex.IsMatch(args[0], "^node-(tcp4|proxy|system-dns|child-proxy)$");
+            if (!nodeOperation && !Regex.IsMatch(args[0], "^(tcp[46]|udp[46]|system-dns|local-tcp|local-udp|proxy|child-same|child-other|child-proxy|control-probe)$"))
                 throw new ArgumentException("Unknown fixed network operation");
             Check(DeriveAppContainerSidFromAppContainerName(Name, out sid));
-            return Launch(sid, args[0] + " " + args[1] + " " + args[2]);
+            if (nodeOperation)
+            {
+                Executable = Path.Combine(binaryRoot, "node.exe");
+                return Launch(sid, "\"" + Path.Combine(binaryRoot, "ManagedNodeAppContainerProbe.cjs") + "\" " + args[0].Substring(5) + " " + args[1] + " " + args[2], args[2], args[0].Substring(5) + "|" + args[1] + "|" + args[2]);
+            }
+            return Launch(sid, args[0] + " " + args[1] + " " + args[2], args[2]);
         }
         catch (Exception error)
         {
@@ -91,6 +106,28 @@ internal static class ManagedAppContainerProbe
             InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
             PropagationFlags.None, AccessControlType.Allow));
         Directory.SetAccessControl(path, acl);
+    }
+
+    private static void GrantAncestorMetadata(string path, SecurityIdentifier sid)
+    {
+        // Node canonicalizes its script path. This grant cannot list directory
+        // contents, read file data, or inherit into unrelated guest files.
+        DirectorySecurity acl = Directory.GetAccessControl(path);
+        acl.AddAccessRule(new FileSystemAccessRule(sid,
+            FileSystemRights.ReadAttributes, InheritanceFlags.None,
+            PropagationFlags.None, AccessControlType.Allow));
+        Directory.SetAccessControl(path, acl);
+        int owned = 0;
+        foreach (FileSystemAccessRule rule in Directory.GetAccessControl(path).GetAccessRules(true, false, typeof(SecurityIdentifier)))
+        {
+            if (!rule.IdentityReference.Equals(sid)) continue;
+            owned++;
+            FileSystemRights allowed = FileSystemRights.ReadAttributes | FileSystemRights.Synchronize;
+            if (rule.AccessControlType != AccessControlType.Allow || rule.InheritanceFlags != InheritanceFlags.None ||
+                (rule.FileSystemRights & FileSystemRights.ReadAttributes) == 0 || (rule.FileSystemRights & ~allowed) != 0)
+                throw new InvalidOperationException("Ancestor metadata ACL readback mismatch");
+        }
+        if (owned != 1) throw new InvalidOperationException("Ancestor metadata grant is missing or duplicated");
     }
 
     private static int Loopback(bool enable)
@@ -124,16 +161,66 @@ internal static class ManagedAppContainerProbe
         DirectorySecurity acl = Directory.GetAccessControl(path);
         acl.PurgeAccessRules(sid);
         Directory.SetAccessControl(path, acl);
+        foreach (FileSystemAccessRule rule in Directory.GetAccessControl(path).GetAccessRules(true, false, typeof(SecurityIdentifier)))
+            if (rule.IdentityReference.Equals(sid)) throw new InvalidOperationException("Owned directory ACL cleanup readback mismatch");
     }
 
-    private static int Launch(IntPtr sid, string arguments)
+    private sealed class OwnedDesktop : IDisposable
+    {
+        private IntPtr station;
+        private IntPtr desktop;
+        internal readonly string Path;
+
+        internal OwnedDesktop(IntPtr appContainerSid)
+        {
+            // Only newly created noninteractive objects receive the run SID.
+            string name = "BettBoxAI.Lab." + Guid.NewGuid().ToString("N");
+            Path = name + "\\Default";
+            IntPtr descriptor = IntPtr.Zero;
+            IntPtr original = GetProcessWindowStation();
+            if (original == IntPtr.Zero) throw new Win32Exception();
+            string user = WindowsIdentity.GetCurrent().User.Value;
+            string app = new SecurityIdentifier(appContainerSid).Value;
+            string sddl = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;" + user + ")(A;;GA;;;" + app + ")S:(ML;;NW;;;LW)";
+            uint size;
+            try
+            {
+                if (!ConvertStringSecurityDescriptorToSecurityDescriptor(sddl, 1, out descriptor, out size)) throw new Win32Exception();
+                SecurityAttributes attributes = new SecurityAttributes();
+                attributes.Length = (uint)Marshal.SizeOf(typeof(SecurityAttributes));
+                attributes.Descriptor = descriptor;
+                station = CreateWindowStation(name, 0, 0x000f037f, ref attributes);
+                if (station == IntPtr.Zero) throw new Win32Exception();
+                if (!SetProcessWindowStation(station)) throw new Win32Exception();
+                try
+                {
+                    desktop = CreateDesktop("Default", IntPtr.Zero, IntPtr.Zero, 0, 0x000f01ff, ref attributes);
+                    if (desktop == IntPtr.Zero) throw new Win32Exception();
+                }
+                finally { if (!SetProcessWindowStation(original)) throw new Win32Exception(); }
+            }
+            catch { Dispose(); throw; }
+            finally { if (descriptor != IntPtr.Zero) LocalFree(descriptor); }
+        }
+
+        public void Dispose()
+        {
+            if (desktop != IntPtr.Zero) { if (!CloseDesktop(desktop)) Console.Error.WriteLine("Owned desktop close failed " + Marshal.GetLastWin32Error()); desktop = IntPtr.Zero; }
+            if (station != IntPtr.Zero) { if (!CloseWindowStation(station)) Console.Error.WriteLine("Owned window station close failed " + Marshal.GetLastWin32Error()); station = IntPtr.Zero; }
+        }
+    }
+
+    private static int Launch(IntPtr sid, string arguments, string label, string nodeCompletion = null)
     {
         IntPtr size = IntPtr.Zero;
-        InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref size);
+        InitializeProcThreadAttributeList(IntPtr.Zero, 2, 0, ref size);
         IntPtr attributes = Marshal.AllocHGlobal(size);
         IntPtr capabilities = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(SecurityCapabilities)));
+        IntPtr handles = Marshal.AllocHGlobal(IntPtr.Size * 3);
         ProcessInformation process = new ProcessInformation();
         IntPtr job = CreateJobObject(IntPtr.Zero, null);
+        OwnedDesktop desktop = null;
+        FileStream input = null, output = null, error = null;
         bool initialized = false;
         try
         {
@@ -148,18 +235,32 @@ internal static class ManagedAppContainerProbe
                 if (!SetInformationJobObject(job, 9, data, (uint)length)) throw new Win32Exception();
             }
             finally { Marshal.FreeHGlobal(data); }
-            if (!InitializeProcThreadAttributeList(attributes, 1, 0, ref size)) throw new Win32Exception();
+            if (!InitializeProcThreadAttributeList(attributes, 2, 0, ref size)) throw new Win32Exception();
             initialized = true;
             SecurityCapabilities caps = new SecurityCapabilities();
             caps.AppContainerSid = sid; // Deliberately no network capabilities.
             Marshal.StructureToPtr(caps, capabilities, false);
             if (!UpdateProcThreadAttribute(attributes, 0, new IntPtr(0x20009), capabilities,
                 new IntPtr(Marshal.SizeOf(typeof(SecurityCapabilities))), IntPtr.Zero, IntPtr.Zero)) throw new Win32Exception();
+            input = new FileStream(Path.Combine(Root, label + ".launcher.in"), FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite);
+            output = new FileStream(Path.Combine(Root, label + ".launcher.out"), FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite);
+            error = new FileStream(Path.Combine(Root, label + ".launcher.err"), FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite);
+            IntPtr[] inherited = { input.SafeFileHandle.DangerousGetHandle(), output.SafeFileHandle.DangerousGetHandle(), error.SafeFileHandle.DangerousGetHandle() };
+            foreach (IntPtr handle in inherited) if (!SetHandleInformation(handle, 1, 1)) throw new Win32Exception();
+            Marshal.Copy(inherited, 0, handles, inherited.Length);
+            if (!UpdateProcThreadAttribute(attributes, 0, new IntPtr(0x20002), handles,
+                new IntPtr(IntPtr.Size * inherited.Length), IntPtr.Zero, IntPtr.Zero)) throw new Win32Exception();
             StartupInformationEx startup = new StartupInformationEx();
             startup.Startup.cb = (uint)Marshal.SizeOf(typeof(StartupInformationEx));
+            startup.Startup.Flags = 0x100;
+            startup.Startup.Input = inherited[0];
+            startup.Startup.Output = inherited[1];
+            startup.Startup.Error = inherited[2];
+            desktop = new OwnedDesktop(sid);
+            startup.Startup.Desktop = desktop.Path;
             startup.Attributes = attributes;
             StringBuilder command = new StringBuilder("\"" + Executable + "\" " + arguments);
-            if (!CreateProcess(Executable, command, IntPtr.Zero, IntPtr.Zero, false,
+            if (!CreateProcess(Executable, command, IntPtr.Zero, IntPtr.Zero, true,
                 0x08080004, IntPtr.Zero, Path.GetDirectoryName(Executable), ref startup, out process)) throw new Win32Exception();
             if (!AssignProcessToJobObject(job, process.Process))
             {
@@ -167,25 +268,62 @@ internal static class ManagedAppContainerProbe
                 throw new Win32Exception();
             }
             if (ResumeThread(process.Thread) == uint.MaxValue) throw new Win32Exception();
-            if (WaitForSingleObject(process.Process, 10000) != 0) throw new TimeoutException("Contained probe timed out");
+            if (WaitForSingleObject(process.Process, 10000) != 0)
+            {
+                string completion = Path.Combine(Root, label + ".node-completed");
+                if (nodeCompletion != null && File.Exists(completion))
+                {
+                    string record = File.ReadAllText(completion);
+                    foreach (int completedExit in new int[] { 0, 10 })
+                    {
+                        if (record != "finished|" + nodeCompletion + "|" + completedExit) continue;
+                        if (!TerminateJobObject(job, (uint)completedExit) || WaitForSingleObject(process.Process, 1000) != 0) throw new Win32Exception();
+                        Console.WriteLine("fixture_terminated_after_explicit_completion=true");
+                        Console.WriteLine("contained_exit=" + completedExit);
+                        return completedExit;
+                    }
+                }
+                throw new TimeoutException("Contained probe timed out without a completed fixed result");
+            }
             uint exit;
             if (!GetExitCodeProcess(process.Process, out exit)) throw new Win32Exception();
             Console.WriteLine("contained_exit=" + exit);
+            if (exit != 0)
+            {
+                error.Position = 0;
+                using (StreamReader reader = new StreamReader(error, Encoding.UTF8, true, 1024, true))
+                {
+                    char[] diagnostics = new char[8192];
+                    int count = reader.Read(diagnostics, 0, diagnostics.Length);
+                    Console.Error.Write(diagnostics, 0, count);
+                }
+            }
             return (int)exit;
         }
         finally
         {
-            if (job != IntPtr.Zero) CloseHandle(job);
+            if (job != IntPtr.Zero)
+            {
+                TerminateJobObject(job, 20);
+                if (process.Process != IntPtr.Zero) WaitForSingleObject(process.Process, 1000);
+                CloseHandle(job);
+            }
             if (process.Thread != IntPtr.Zero) CloseHandle(process.Thread);
             if (process.Process != IntPtr.Zero) CloseHandle(process.Process);
             if (initialized) DeleteProcThreadAttributeList(attributes);
             Marshal.FreeHGlobal(capabilities);
             Marshal.FreeHGlobal(attributes);
+            Marshal.FreeHGlobal(handles);
+            if (input != null) input.Dispose();
+            if (output != null) output.Dispose();
+            if (error != null) error.Dispose();
+            if (desktop != null) desktop.Dispose();
         }
     }
 
     private static void Check(int result) { if (result < 0) Marshal.ThrowExceptionForHR(result); }
     [StructLayout(LayoutKind.Sequential)] private struct SecurityCapabilities { public IntPtr AppContainerSid, Capabilities; public uint Count, Reserved; }
+    [StructLayout(LayoutKind.Sequential)] private struct SecurityAttributes { public uint Length; public IntPtr Descriptor; [MarshalAs(UnmanagedType.Bool)] public bool Inherit; }
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] private struct StartupInformation
     {
         public uint cb; public string Reserved, Desktop, Title;
@@ -218,4 +356,14 @@ internal static class ManagedAppContainerProbe
     [DllImport("kernel32.dll", SetLastError = true)] private static extern bool GetExitCodeProcess(IntPtr process, out uint code);
     [DllImport("kernel32.dll", SetLastError = true)] private static extern bool TerminateProcess(IntPtr process, uint code);
     [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern bool SetHandleInformation(IntPtr handle, uint mask, uint flags);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern bool ConvertStringSecurityDescriptorToSecurityDescriptor(string text, uint revision, out IntPtr descriptor, out uint size);
+    [DllImport("kernel32.dll")] private static extern IntPtr LocalFree(IntPtr memory);
+    [DllImport("user32.dll", EntryPoint = "CreateWindowStationW", CharSet = CharSet.Unicode, SetLastError = true)] private static extern IntPtr CreateWindowStation(string name, uint flags, uint access, ref SecurityAttributes attributes);
+    [DllImport("user32.dll", SetLastError = true)] private static extern bool SetProcessWindowStation(IntPtr station);
+    [DllImport("user32.dll", SetLastError = true)] private static extern IntPtr GetProcessWindowStation();
+    [DllImport("user32.dll", EntryPoint = "CreateDesktopW", CharSet = CharSet.Unicode, SetLastError = true)] private static extern IntPtr CreateDesktop(string name, IntPtr device, IntPtr mode, uint flags, uint access, ref SecurityAttributes attributes);
+    [DllImport("user32.dll", SetLastError = true)] private static extern bool CloseDesktop(IntPtr desktop);
+    [DllImport("user32.dll", SetLastError = true)] private static extern bool CloseWindowStation(IntPtr station);
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern bool TerminateJobObject(IntPtr job, uint exit);
 }

@@ -15,7 +15,9 @@ function Invoke-BettBoxAppContainerAcceptance {
         [Parameter(Mandatory)][string]$ExpectedCoreSha256,
         [Parameter(Mandatory)][pscredential]$ProCredential,
         [Parameter(Mandatory)][pscredential]$RcvCredential,
-        [Parameter(Mandatory)][string]$EvidenceDirectory
+        [Parameter(Mandatory)][string]$EvidenceDirectory,
+        [string]$NodeBinary,
+        [string]$ExpectedNodeSha256
     )
     $ErrorActionPreference = 'Stop'
     if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'The fixed lab requires an administrator PowerShell on the host' }
@@ -24,6 +26,10 @@ function Invoke-BettBoxAppContainerAcceptance {
     $nativeHash=$ExpectedNativeSha256
     $policyHash=$ExpectedPolicySha256
     $coreHash=$ExpectedCoreSha256
+    if($NodeBinary -or $ExpectedNodeSha256){
+        if(-not $NodeBinary -or $ExpectedNodeSha256 -cnotmatch '^[0-9a-f]{64}$' -or
+            (Get-FileHash -LiteralPath $NodeBinary -Algorithm SHA256).Hash.ToLowerInvariant() -cne $ExpectedNodeSha256){throw 'An explicit verified Node executable is required'}
+    }
     $mutex=[Threading.Mutex]::new($false,'Global\BettBoxAIManagedLabAcceptance')
     $locked=$false
     $run=[DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ')
@@ -89,6 +95,12 @@ function Invoke-BettBoxAppContainerAcceptance {
             New-Item -ItemType Directory -Path "C:\BettBox-AI-Acceptance\AppContainer\$run"|Out-Null
         }
         foreach($name in 'Probe','ManagedUnlistedChildProbe') {Copy-Item -LiteralPath $native -Destination "C:\BettBox-AI-Acceptance\AppContainer\$run\$name.exe" -ToSession $pro}
+        if($NodeBinary){
+            Copy-Item -LiteralPath $NodeBinary -Destination "C:\BettBox-AI-Acceptance\AppContainer\$run\node.exe" -ToSession $pro
+            Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'ManagedNodeAppContainerProbe.cjs') -Destination "C:\BettBox-AI-Acceptance\AppContainer\$run\ManagedNodeAppContainerProbe.cjs" -ToSession $pro
+            $result.node_sha256=$ExpectedNodeSha256
+            $result.node_fixture_sha256=(Get-FileHash -LiteralPath (Join-Path $PSScriptRoot 'ManagedNodeAppContainerProbe.cjs') -Algorithm SHA256).Hash.ToLowerInvariant()
+        }
         Copy-Item -LiteralPath $fixture -Destination 'C:\BettBox-AI-Acceptance\Tools\ManagedLocalNetworkReceiver.exe' -ToSession $pro -Force
         Copy-Item -LiteralPath $launcher -Destination 'C:\BettBox-AI-Acceptance\Tools\ManagedAppContainerProbe.exe' -ToSession $pro -Force
         Copy-Item -LiteralPath $policy -Destination 'C:\BettBox-AI-Acceptance\Tools\ManagedAppContainerPolicy.exe' -ToSession $pro -Force
@@ -162,20 +174,31 @@ function Invoke-BettBoxAppContainerAcceptance {
             if($p.ExitCode -ne 0){throw "Container prepare failed $($p.Stderr)"}
             $p
         }
+        if($result.prepare.Stdout -notmatch '(?m)^created=(S-1-15-2-[0-9-]+)\r?$'){throw 'The owned package SID was not confirmed'}
+        $result.package_sid=$Matches[1]
         function Invoke-AppContainerCheck([string]$Mode,[string]$Label,[bool]$Contained,[bool]$ShouldPass){
             $p=Invoke-Command -Session $pro -ArgumentList $Mode,$Label,$Contained,$run -ScriptBlock {
                 param($mode,$label,$contained,$run)
-                $file=if($contained){'C:\BettBox-AI-Acceptance\Tools\ManagedAppContainerProbe.exe'}else{"C:\BettBox-AI-Acceptance\AppContainer\$run\Probe.exe"}
-                Invoke-BettBoxLabProcess -FilePath $file -ArgumentList $mode,$run,$label -TimeoutMilliseconds 15000
+                $file=if($contained){'C:\BettBox-AI-Acceptance\Tools\ManagedAppContainerProbe.exe'}elseif($mode.StartsWith('node-')){"C:\BettBox-AI-Acceptance\AppContainer\$run\node.exe"}else{"C:\BettBox-AI-Acceptance\AppContainer\$run\Probe.exe"}
+                $arguments=if(-not $contained -and $mode.StartsWith('node-')){@("C:\BettBox-AI-Acceptance\AppContainer\$run\ManagedNodeAppContainerProbe.cjs",$mode.Substring(5),$run,$label)}else{@($mode,$run,$label)}
+                Invoke-BettBoxLabProcess -FilePath $file -ArgumentList $arguments -TimeoutMilliseconds 15000
             }
             if($p.ExitCode -notin 0,10){throw "Invalid probe runtime $Label exit=$($p.ExitCode) $($p.Stderr)"}
-            $marker=Invoke-Command -Session $pro -ArgumentList $Label -ScriptBlock {param($label);Get-Content -LiteralPath "$global:ExperimentRoot\$label.started.json" -Raw|ConvertFrom-Json}
+            $identityLabel=if($Mode.StartsWith('node-')){$Label+'-identity'}else{$Label}
+            $marker=Invoke-Command -Session $pro -ArgumentList $identityLabel -ScriptBlock {param($label);Get-Content -LiteralPath "$global:ExperimentRoot\$label.started.json" -Raw|ConvertFrom-Json}
             if($marker.appcontainer -cne $Contained -or -not $marker.started -or ($Mode -in 'child-other','child-proxy' -and $marker.executable -notlike '*\ManagedUnlistedChildProbe.exe')){throw "Probe token or child identity mismatch $Label"}
+            if(($Contained -and $marker.appcontainer_sid -cne $result.package_sid) -or (-not $Contained -and $marker.appcontainer_sid)){throw "Probe package SID mismatch $Label"}
             $check=[ordered]@{label=$Label;mode=$Mode;contained=$Contained;should_pass=$ShouldPass;exit_code=$p.ExitCode;stdout=$p.Stdout;stderr=$p.Stderr}
+            if($Mode.StartsWith('node-')){
+                $nodeState=Invoke-Command -Session $pro -ArgumentList $Label -ScriptBlock {param($label);Get-Content -LiteralPath "$global:ExperimentRoot\$label.node-started.json" -Raw|ConvertFrom-Json}
+                if(-not $nodeState.started -or -not $nodeState.node -or $nodeState.executable -notlike '*\node.exe'){throw "Node runtime startup was not confirmed $Label"}
+                $check['node_version']=$nodeState.node
+            }
             $checks.Add([pscustomobject]$check)
             Write-Host "$Label exit=$($p.ExitCode) expected=$ShouldPass"
         }
         $modes=@('tcp4','tcp6','udp4','udp6','system-dns','local-tcp','local-udp','child-other','proxy','child-proxy','control-probe')
+        if($NodeBinary){$modes+=@('node-tcp4','node-proxy','node-system-dns','node-child-proxy')}
         foreach($mode in $modes){Invoke-AppContainerCheck $mode "ordinary-$mode" $false $true}
         $result.loopback=Invoke-Command -Session $pro -ArgumentList $run -ScriptBlock {
             param($run)
@@ -221,11 +244,12 @@ function Invoke-BettBoxAppContainerAcceptance {
         Set-AppContainerLabPolicy held
         foreach($mode in $modes){Invoke-AppContainerCheck $mode "contained-held-$mode" $true $false}
         Set-AppContainerLabPolicy active
-        foreach($mode in $modes){Invoke-AppContainerCheck $mode "contained-active-$mode" $true ($mode -in 'proxy','child-proxy')}
+        foreach($mode in $modes){Invoke-AppContainerCheck $mode "contained-active-$mode" $true ($mode -in 'proxy','child-proxy','node-proxy','node-child-proxy')}
         foreach($node in 'residential','airport'){
             Invoke-Command -Session $rcv -ArgumentList $node -ScriptBlock {param($node);Stop-BettBoxLabCore $global:ExperimentCores[$node];$global:ExperimentCores.Remove($node)}
             Invoke-AppContainerCheck proxy "$node-fault-proxy" $true $false
             Invoke-AppContainerCheck child-proxy "$node-fault-child" $true $false
+            if($NodeBinary){Invoke-AppContainerCheck node-proxy "$node-fault-node" $true $false}
             Invoke-AppContainerCheck tcp4 "$node-fault-ordinary" $false $true
             Set-AppContainerLabPolicy held
             Invoke-Command -Session $rcv -ArgumentList $node,$run -ScriptBlock {param($node,$run);$global:ExperimentCores[$node]=Start-BettBoxLabCore -Role $node -RunId $run}
@@ -234,6 +258,7 @@ function Invoke-BettBoxAppContainerAcceptance {
             Set-AppContainerLabPolicy active
             Invoke-AppContainerCheck proxy "$node-restored-proxy" $true $true
             Invoke-AppContainerCheck child-proxy "$node-restored-child" $true $true
+            if($NodeBinary){Invoke-AppContainerCheck node-proxy "$node-restored-node" $true $true}
         }
         Set-AppContainerLabPolicy held
         foreach($mode in $modes){Invoke-AppContainerCheck $mode "contained-final-$mode" $true $false}
@@ -251,7 +276,7 @@ function Invoke-BettBoxAppContainerAcceptance {
             }elseif($check.should_pass -and $matches.Count -lt 1){throw "Positive receiver evidence missing $($check.label)"}
             if(-not $check.should_pass -and $matches.Count -gt 0){throw "Contained traffic reached receiver $($check.label)"}
             if(($check.exit_code -eq 0) -ne $check.should_pass){throw "Unexpected network result $($check.label)"}
-            if($check.should_pass -and $check.mode -in 'proxy','child-proxy' -and @($matches|Where-Object Peer -notmatch '^192\.0\.2\.20:\d+$').Count){throw "The successful proxy probe bypassed its synthetic residential node $($check.label)"}
+            if($check.should_pass -and $check.mode -in 'proxy','child-proxy','node-proxy','node-child-proxy' -and @($matches|Where-Object Peer -notmatch '^192\.0\.2\.20:\d+$').Count){throw "The successful proxy probe bypassed its synthetic residential node $($check.label)"}
         }
         $result.receiver_evidence_verified=$true
         $result.success=$true

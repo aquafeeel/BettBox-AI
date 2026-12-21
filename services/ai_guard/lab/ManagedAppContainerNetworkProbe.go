@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"syscall"
 	"time"
 	"unsafe"
@@ -33,10 +34,10 @@ func run() int {
 		return 20
 	}
 	mode, runID, label := os.Args[1], os.Args[2], os.Args[3]
-	if !regexp.MustCompile(`^(tcp[46]|udp[46]|system-dns|local-tcp|local-udp|proxy|child-same|child-other|child-proxy|control-probe)$`).MatchString(mode) {
+	if !regexp.MustCompile(`^(tcp[46]|udp[46]|system-dns|local-tcp|local-udp|proxy|child-same|child-other|child-proxy|control-probe|identity)$`).MatchString(mode) {
 		return 20
 	}
-	contained, err := isAppContainer()
+	contained, packageSid, err := appContainerIdentity()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 20
@@ -46,13 +47,16 @@ func run() int {
 		return 20
 	}
 	marker, _ := json.Marshal(map[string]any{
-		"started": true, "appcontainer": contained, "executable": executable,
+		"started": true, "appcontainer": contained, "appcontainer_sid": packageSid, "executable": executable,
 		"pid": os.Getpid(), "mode": mode, "label": label,
 	})
 	root := filepath.Join(`C:\BettBox-AI-Acceptance\Protocol`, runID)
 	if err := os.WriteFile(filepath.Join(root, label+".started.json"), marker, 0600); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 20
+	}
+	if mode == "identity" {
+		return 0
 	}
 	if mode == "child-same" || mode == "child-other" || mode == "child-proxy" {
 		child := executable
@@ -162,21 +166,42 @@ func run() int {
 	return 0
 }
 
-func isAppContainer() (bool, error) {
+func appContainerIdentity() (bool, string, error) {
 	advapi := syscall.NewLazyDLL("advapi32.dll")
 	var token syscall.Handle
 	process, err := syscall.GetCurrentProcess()
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
 	if ok, _, callErr := advapi.NewProc("OpenProcessToken").Call(uintptr(process), 8, uintptr(unsafe.Pointer(&token))); ok == 0 {
-		return false, callErr
+		return false, "", callErr
 	}
 	defer syscall.CloseHandle(token)
 	var value, length uint32
 	if ok, _, callErr := advapi.NewProc("GetTokenInformation").Call(uintptr(token), 29,
 		uintptr(unsafe.Pointer(&value)), 4, uintptr(unsafe.Pointer(&length))); ok == 0 {
-		return false, callErr
+		return false, "", callErr
 	}
-	return value != 0, nil
+	if value == 0 {
+		return false, "", nil
+	}
+	if ok, _, callErr := advapi.NewProc("GetTokenInformation").Call(uintptr(token), 31,
+		0, 0, uintptr(unsafe.Pointer(&length))); ok != 0 || callErr != syscall.ERROR_INSUFFICIENT_BUFFER {
+		return false, "", fmt.Errorf("package SID size query failed: %v", callErr)
+	}
+	if length < uint32(unsafe.Sizeof(uintptr(0))) || length > 4096 {
+		return false, "", fmt.Errorf("unexpected package SID token length %d", length)
+	}
+	buffer := make([]byte, length)
+	if ok, _, callErr := advapi.NewProc("GetTokenInformation").Call(uintptr(token), 31,
+		uintptr(unsafe.Pointer(&buffer[0])), uintptr(len(buffer)), uintptr(unsafe.Pointer(&length))); ok == 0 {
+		return false, "", callErr
+	}
+	sid := *(**syscall.SID)(unsafe.Pointer(&buffer[0]))
+	if sid == nil {
+		return false, "", fmt.Errorf("contained token has no package SID")
+	}
+	packageSid, err := sid.String()
+	runtime.KeepAlive(buffer)
+	return true, packageSid, err
 }
