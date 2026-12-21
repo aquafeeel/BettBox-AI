@@ -290,9 +290,64 @@ function Invoke-BettBoxManagedServiceAcceptance {
             if (($probe.ExitCode -eq 0) -ne $ShouldPass) { throw "Managed probe failed its expected result $Label, exit $($probe.ExitCode)" }
             Write-Host "Verified $Label"
         }
+        function Test-ManagedLabPortReservation([string]$Label) {
+            $record = Invoke-Command -Session $pro -ScriptBlock {
+                if (Get-CimInstance Win32_Process -Filter "Name='BettBoxAIGuardedCore.exe'") { throw 'Bind reservation checks require the trusted core to be absent' }
+                $checks = @()
+                foreach ($protocol in 'TCP', 'UDP') {
+                    foreach ($address in '127.0.0.1', '0.0.0.0', '::1', '::') {
+                        $ip = [Net.IPAddress]::Parse($address)
+                        $type = if ($protocol -ceq 'TCP') { [Net.Sockets.SocketType]::Stream } else { [Net.Sockets.SocketType]::Dgram }
+                        $transport = if ($protocol -ceq 'TCP') { [Net.Sockets.ProtocolType]::Tcp } else { [Net.Sockets.ProtocolType]::Udp }
+                        foreach ($port in 17890, 17891) {
+                            $socket = [Net.Sockets.Socket]::new($ip.AddressFamily, $type, $transport)
+                            $errorCode = 0
+                            $bound = $false
+                            try {
+                                $socket.ExclusiveAddressUse = $true
+                                try { $socket.Bind([Net.IPEndPoint]::new($ip, $port)); $bound = $true }
+                                catch {
+                                    $exception = $_.Exception
+                                    while ($exception.InnerException) { $exception = $exception.InnerException }
+                                    if ($exception -isnot [Net.Sockets.SocketException]) { throw }
+                                    $errorCode = $exception.NativeErrorCode
+                                }
+                                if ($port -eq 17890 -and ($bound -or $errorCode -ne 10013)) { throw "Untrusted reserved bind was not denied by policy $protocol $address $errorCode" }
+                                if ($port -eq 17891 -and -not $bound) { throw "Ordinary bind positive control failed $protocol $address $errorCode" }
+                                $checks += [pscustomobject]@{protocol=$protocol;address=$address;port=$port;bound=$bound;error_code=$errorCode}
+                            } finally { $socket.Dispose() }
+                        }
+                    }
+                }
+                [pscustomobject]@{success=$true;checks=$checks}
+            }
+            if (-not $record.success -or $record.checks.Count -ne 16) { throw 'Incomplete managed bind reservation proof' }
+            $result["${Label}_bind_reservation"] = $record
+            Write-Host "Verified $Label bind reservation and ordinary-port controls"
+        }
         Initialize-ManagedLabSession
         $result.initial_service = Wait-ManagedLabOnline
         $enrolled = $true
+        $result.preexisting_listener_conflicts = Invoke-Command -Session $pro -ScriptBlock {
+            # Both conflicting sockets must exist before the first reservation.
+            $global:ManagedLabConflictSockets = @{}
+            try {
+                foreach ($protocol in 'TCP', 'UDP') {
+                    $type = if ($protocol -ceq 'TCP') { [Net.Sockets.SocketType]::Stream } else { [Net.Sockets.SocketType]::Dgram }
+                    $transport = if ($protocol -ceq 'TCP') { [Net.Sockets.ProtocolType]::Tcp } else { [Net.Sockets.ProtocolType]::Udp }
+                    $socket = [Net.Sockets.Socket]::new([Net.Sockets.AddressFamily]::InterNetwork, $type, $transport)
+                    $global:ManagedLabConflictSockets[$protocol] = $socket
+                    $socket.ExclusiveAddressUse = $true
+                    $socket.Bind([Net.IPEndPoint]::new([Net.IPAddress]::Loopback, 17890))
+                    if ($protocol -ceq 'TCP') { $socket.Listen(1) }
+                }
+                [pscustomobject]@{tcp=[string]$global:ManagedLabConflictSockets['TCP'].LocalEndPoint;udp=[string]$global:ManagedLabConflictSockets['UDP'].LocalEndPoint}
+            } catch {
+                foreach ($socket in @($global:ManagedLabConflictSockets.Values)) { $socket.Dispose() }
+                $global:ManagedLabConflictSockets = @{}
+                throw
+            }
+        }
         foreach ($protocol in 'TCP', 'UDP') {
             $kind = $protocol.ToLowerInvariant()
             $conflictBegin = Invoke-Command -Session $pro -ArgumentList $request -ScriptBlock { param($r); Invoke-ManagedLabCli @{op = 'guarded_begin'; request = $r} }
@@ -300,13 +355,8 @@ function Invoke-BettBoxManagedServiceAcceptance {
             try {
                 $result["listener_${kind}_bound"] = Invoke-Command -Session $pro -ArgumentList $protocol -ScriptBlock {
                     param($protocol)
-                    $type = if ($protocol -ceq 'TCP') { [Net.Sockets.SocketType]::Stream } else { [Net.Sockets.SocketType]::Dgram }
-                    $transport = if ($protocol -ceq 'TCP') { [Net.Sockets.ProtocolType]::Tcp } else { [Net.Sockets.ProtocolType]::Udp }
-                    $global:ManagedLabConflictSocket = [Net.Sockets.Socket]::new([Net.Sockets.AddressFamily]::InterNetwork, $type, $transport)
-                    $global:ManagedLabConflictSocket.ExclusiveAddressUse = $true
-                    $global:ManagedLabConflictSocket.Bind([Net.IPEndPoint]::new([Net.IPAddress]::Loopback, 17890))
-                    if ($protocol -ceq 'TCP') { $global:ManagedLabConflictSocket.Listen(1) }
-                    [pscustomobject]@{protocol = $protocol; endpoint = [string]$global:ManagedLabConflictSocket.LocalEndPoint}
+                    if (-not $global:ManagedLabConflictSockets.ContainsKey($protocol)) { throw 'Missing owned pre-existing conflict socket' }
+                    [pscustomobject]@{protocol = $protocol; endpoint = [string]$global:ManagedLabConflictSockets[$protocol].LocalEndPoint}
                 }
                 $failure = Invoke-Command -Session $pro -ArgumentList $conflictBlocked -ScriptBlock {
                     param($receipt)
@@ -326,12 +376,14 @@ function Invoke-BettBoxManagedServiceAcceptance {
                 Invoke-ManagedLabProbe "listener-conflict-$protocol-proxy".ToLowerInvariant() $true $true $false
                 Invoke-ManagedLabProbe "listener-conflict-$protocol-ordinary".ToLowerInvariant() $false $false $true
             } finally {
-                Invoke-Command -Session $pro -ScriptBlock {
-                    if ($global:ManagedLabConflictSocket) { $global:ManagedLabConflictSocket.Dispose(); $global:ManagedLabConflictSocket = $null }
+                Invoke-Command -Session $pro -ArgumentList $protocol -ScriptBlock {
+                    param($protocol)
+                    if ($global:ManagedLabConflictSockets.ContainsKey($protocol)) { $global:ManagedLabConflictSockets[$protocol].Dispose(); $global:ManagedLabConflictSockets.Remove($protocol) }
                 }
             }
             $request = New-BettBoxManagedLabRequest -Candidate $candidate -Programs @('C:\BettBox-AI-Acceptance\Tools\ManagedProtectedProbe.exe')
         }
+        Test-ManagedLabPortReservation initial-held
         $begin = Invoke-Command -Session $pro -ArgumentList $request -ScriptBlock { param($r); Invoke-ManagedLabCli @{op = 'guarded_begin'; request = $r} }
         $blocked = Assert-BettBoxManagedLabReceipt -Response $begin -Request $request -Phase blocked
         $result.begin = $begin
@@ -442,6 +494,7 @@ function Invoke-BettBoxManagedServiceAcceptance {
                 Invoke-ManagedLabProbe final-held-proxy $true $true $false
                 Invoke-ManagedLabProbe final-held-direct $true $false $false
                 Invoke-ManagedLabProbe final-ordinary $false $false $true
+                Test-ManagedLabPortReservation final-held
                 $result.final_native = Invoke-Command -Session $pro -ArgumentList $id -ScriptBlock {
                     param($run)
                     $folder = "C:\BettBox-AI-Acceptance\Chain\$run"
@@ -479,6 +532,14 @@ function Invoke-BettBoxManagedServiceAcceptance {
             } catch { $result.success = $false; $result.receiver_error = $_.Exception.Message }
         }
         if ($pro -and $proFilesPrepared -and (Test-Path -LiteralPath $output)) {
+            try {
+                Invoke-Command -Session $pro -ScriptBlock {
+                    if ($global:ManagedLabConflictSockets) {
+                        foreach ($socket in @($global:ManagedLabConflictSockets.Values)) { $socket.Dispose() }
+                        $global:ManagedLabConflictSockets = @{}
+                    }
+                }
+            } catch { $result.success = $false; $result.conflict_cleanup_error = $_.Exception.Message }
             try { Copy-Item -LiteralPath "C:\BettBox-AI-Acceptance\Chain\$id" -Destination (Join-Path $output 'protected') -FromSession $pro -Recurse }
             catch { $result.success = $false; $result.evidence_copy_error = $_.Exception.Message }
         }

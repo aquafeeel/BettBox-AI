@@ -21,6 +21,7 @@ pub mod env_win;
 pub mod firewall_com;
 pub mod leak_shield_win;
 pub mod managed_egress_win;
+pub mod managed_listener_win;
 pub mod mihomo_win;
 pub mod netwatch_win;
 pub mod notify_win;

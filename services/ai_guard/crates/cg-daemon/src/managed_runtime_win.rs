@@ -2,7 +2,7 @@
 use crate::managed_config::{CoreProof, MachineIntent, ManagedDriver, ManagedRecord};
 use cg_platform::{
     crypto_win::{self, DpapiScope},
-    managed_egress_win,
+    managed_egress_win, managed_listener_win,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -233,6 +233,17 @@ impl NativeManagedDriver {
         }
         result
     }
+
+    fn verify_core_listener(&mut self) -> Result<(), String> {
+        managed_listener_win::verify_reservation(&self.runtime.join(CORE_NAME))
+            .map_err(|e| format!("Managed proxy reservation verification failed ({e})"))?;
+        let core = self.core.as_mut().ok_or_else(error)?;
+        if core.child.try_wait().map_err(|_| error())?.is_some() {
+            return Err(error());
+        }
+        managed_listener_win::verify_owner(core.child.id())
+            .map_err(|e| format!("Managed proxy listener verification failed ({e})"))
+    }
 }
 
 impl ManagedDriver for NativeManagedDriver {
@@ -313,14 +324,23 @@ impl ManagedDriver for NativeManagedDriver {
     }
     fn hold(&mut self, programs: &[String]) -> Result<(), String> {
         managed_egress_win::hold(&programs.iter().map(PathBuf::from).collect::<Vec<_>>())
-            .map_err(|_| error())
+            .map_err(|_| error())?;
+        let core = self.prepare_core()?;
+        managed_listener_win::reserve(&core)
+            .map_err(|e| format!("Managed proxy reservation failed ({e})"))
     }
     fn verify_policy(&mut self, programs: &[String], held: bool) -> Result<(), String> {
         managed_egress_win::verify(
             &programs.iter().map(PathBuf::from).collect::<Vec<_>>(),
             held,
         )
-        .map_err(|_| error())
+        .map_err(|_| error())?;
+        managed_listener_win::verify_reservation(&self.runtime.join(CORE_NAME))
+            .map_err(|e| format!("Managed proxy reservation verification failed ({e})"))?;
+        if !held {
+            self.verify_core_listener()?;
+        }
+        Ok(())
     }
     fn stop_core(&mut self) -> Result<(), String> {
         if let Some(mut core) = self.core.take() {
@@ -334,6 +354,8 @@ impl ManagedDriver for NativeManagedDriver {
             return Err(error());
         }
         let path = self.prepare_core()?;
+        managed_listener_win::verify_reservation(&path)
+            .map_err(|e| format!("Managed proxy reservation verification failed ({e})"))?;
         let home = self.runtime.join("home");
         secure_directory(&home)?;
         self.prepare_resources(&home)?;
@@ -353,20 +375,26 @@ impl ManagedDriver for NativeManagedDriver {
             let _ = self.stop_core();
             return Err("The core and service build types differ".into());
         }
+        self.verify_core_listener()?;
         Ok(proof)
     }
     fn read_core(&mut self) -> Result<CoreProof, String> {
-        serde_json::from_value(self.call("managedState", Value::Null)?).map_err(|_| error())
+        let proof =
+            serde_json::from_value(self.call("managedState", Value::Null)?).map_err(|_| error())?;
+        self.verify_core_listener()?;
+        Ok(proof)
     }
     fn probe(&mut self) -> Result<String, String> {
         // A failed probe is handled by the coordinator, which holds selected
         // applications and terminates this managed core. Keeping it alive could
         // replay pending application requests when the route later recovers.
+        self.verify_core_listener()?;
         let value = self
             .core
             .as_mut()
             .ok_or_else(error)?
             .call("managedProbe", Value::Null)?;
+        self.verify_core_listener()?;
         if value.get("lab_build").and_then(Value::as_bool) != Some(cfg!(feature = "lab-acceptance"))
         {
             return Err(error());
@@ -378,9 +406,13 @@ impl ManagedDriver for NativeManagedDriver {
             .ok_or_else(error)
     }
     fn commit_core(&mut self) -> Result<CoreProof, String> {
-        serde_json::from_value(self.call("managedCommit", Value::Null)?).map_err(|_| error())
+        let proof = serde_json::from_value(self.call("managedCommit", Value::Null)?)
+            .map_err(|_| error())?;
+        self.verify_core_listener()?;
+        Ok(proof)
     }
     fn release(&mut self, programs: &[String]) -> Result<(), String> {
+        self.verify_core_listener()?;
         managed_egress_win::release(&programs.iter().map(PathBuf::from).collect::<Vec<_>>())
             .map_err(|_| error())
     }
