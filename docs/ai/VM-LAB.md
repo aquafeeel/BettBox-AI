@@ -186,6 +186,8 @@ try {
 
 11:34 至 11:39 UTC，`b537c4a` 的实验包再次完成相同 34 项检查，全部符合预期。该构建修复了 Mixed 监听器在 UDP 绑定失败后仍报告就绪的问题。安装包 SHA256 为 `653cc074541372e0fc38091f345c337a6678a258eeebd8e305c6e9bbca51c73b`，证据目录为 `acceptance/managed-20261221T113455Z`。它仍使用此前的界面组合，不能替代新界面构建的验收。
 
+11:55 至 12:00 UTC，`e919258` 的全新 Windows Release 界面及受管后端通过扩展的 40 项检查，包括 TCP/UDP 监听冲突后保持阻断的六项新增检查。证据目录为 `acceptance/managed-20261221T115521Z`，`receiver_evidence_verified=true`，最终 `held` 且 `blocked_verified=true`。安装包位于宿主机仓库外的 `build/BettBox-AI-LabInstaller-e919258`，SHA256 为 `1e49a148da5ba3b06c90f044805d4aeb113a711b1b94f55fb0b99fa9a807b64a`。界面、受管核心、CLI 和后台重新构建，普通代理核心与辅助文件复用此前校验组合。这是实验包，不能安装到日常使用的宿主机。
+
 ### 2026-12-21 协议及进程实测
 
 `Invoke-ManagedProtocolAcceptance.ps1` 以一次成功且最终保持阻断的服务验收结果为前提，核对已安装后端提交及逐文件 SHA256。运行前保存并核验保护来宾检查点。新增地址限于 `fd00:be77:b0a1::/64`，临时 DNS 只指向私有接收器。结束时恢复 DNS、移除本轮新增 IPv6 地址、停止本轮进程并移除本轮入站规则。服务和 WFP 保持阻断。
