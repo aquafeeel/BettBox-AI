@@ -21,7 +21,9 @@
 flutter build windows --debug --no-pub
 ```
 
-Cargo 使用锁定依赖，输出到忽略目录 `.dart_tool/ai_guard_target`。脚本还使用 Go 构建服务拥有的代理核心，将 CLI、服务、受管核心、四份规则数据、许可证、来源及构建记录复制到 `libclash/windows/claudeguard`。服务编译时绑定受管核心和数据哈希。记录包含来源提交、工作区是否有后台改动、构建时间及七份受管文件的 SHA256。
+Cargo 使用锁定依赖，默认显式选择优化后的 `release` 配置，输出到忽略目录 `.dart_tool/ai_guard_target/release`。需要调试版本时传入 `-Profile dev`，该版本从 `debug` 目录暂存。后台配置独立于 Flutter 的 Debug、Profile 或 Release 选择。脚本还使用 Go 构建服务拥有的代理核心，将 CLI、服务、受管核心、四份规则数据、许可证、来源及构建记录复制到 `libclash/windows/claudeguard`。服务编译时绑定受管核心和数据哈希。记录包含 `backend_profile`、来源提交、工作区是否有后台改动、构建时间及七份受管文件的 SHA256。
+
+此前实验包隐式使用 Cargo 的 `dev` 配置。两次首次安装验收在 25 秒内未收到服务上线状态，随后只读诊断发现服务可以上线。一次记录显示服务启动约 24 秒后完成 53 MB 核心文件写入。当前改动优化实际后台构建，保留核心和规则数据的哈希校验及写入回读，保留原有 25 秒验收期限。是否解决首次启动超时，以新构建的隔离来宾验收为准。旧失败记录继续保留。
 
 Windows 后台与 CLI 静态链接 MSVC 运行库，构建记录标记 `crt_linkage=static`。两项程序放在独立子目录时，仍可在未安装 VC++ Redistributable 的测试系统运行。构建脚本保留已有 Rust 编译参数，并在成功或失败后恢复进程环境变量。
 

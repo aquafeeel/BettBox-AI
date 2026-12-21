@@ -4,6 +4,7 @@ param(
     [string]$Go = 'go',
     [string]$TargetDirectory,
     [string]$OutputDirectory,
+    [ValidateSet('dev', 'release')][string]$Profile = 'release',
     [switch]$LabAcceptance
 )
 
@@ -13,6 +14,8 @@ $target = if ($TargetDirectory) { [IO.Path]::GetFullPath($TargetDirectory) } els
 if ($LabAcceptance -and -not $OutputDirectory) { throw 'A lab build requires a separate output directory' }
 $bundle = if ($OutputDirectory) { [IO.Path]::GetFullPath($OutputDirectory) } else { Join-Path $repo 'libclash\windows\claudeguard' }
 $manifest = Join-Path $PSScriptRoot 'Cargo.toml'
+. (Join-Path $PSScriptRoot 'build-profile.ps1')
+$buildPlan = Get-BettBoxAIBackendBuildPlan -TargetDirectory $target -Manifest $manifest -Profile $Profile -LabAcceptance:$LabAcceptance
 New-Item -ItemType Directory -Path $target, $bundle -Force | Out-Null
 $managedCore = Join-Path $target 'BettBoxAIGuardedCore.exe'
 
@@ -48,8 +51,7 @@ try {
     } else {
         $env:RUSTFLAGS = "$previousFlags -C target-feature=+crt-static".Trim()
     }
-    $cargoArguments = @('build', '--locked', '--manifest-path', $manifest, '--target-dir', $target, '-p', 'cg-daemon', '--bins')
-    if ($LabAcceptance) { $cargoArguments += @('--features', 'lab-acceptance') }
+    $cargoArguments = $buildPlan.CargoArguments
     & $Cargo @cargoArguments
     if ($LASTEXITCODE -ne 0) { throw 'AI guard backend build failed' }
 } finally {
@@ -68,7 +70,7 @@ $sourceDirty = [bool](& git -C $repo status --porcelain -- services/ai_guard cor
 New-Item -ItemType Directory -Path $bundle -Force | Out-Null
 $files = [ordered]@{}
 foreach ($name in @('claudeguard-cli.exe', 'claudeguard-daemon.exe')) {
-    $source = Join-Path $target "debug\$name"
+    $source = Join-Path $buildPlan.BinaryDirectory $name
     if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "Missing backend binary $name" }
     Copy-Item -LiteralPath $source -Destination (Join-Path $bundle $name) -Force
     $files[$name] = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -88,6 +90,7 @@ $info = [ordered]@{
     lab_acceptance = [bool]$LabAcceptance
     managed_proxy_port = 17890
     crt_linkage = 'static'
+    backend_profile = $buildPlan.Profile
     upstream_commit = 'dedeef3a5f78c8cd46e3be2c19697e191e741d71'
     source_commit = "$revision".Trim()
     source_dirty = $sourceDirty
