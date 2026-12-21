@@ -96,6 +96,32 @@ pub fn resolve_pipe_name(explicit: Option<&str>) -> String {
     DEFAULT_PIPE_NAME.to_string()
 }
 
+#[cfg(windows)]
+fn validate_managed_server_image(
+    server_image: &std::path::Path,
+    client_image: &std::path::Path,
+) -> Result<(), PipeError> {
+    let denied =
+        || PipeError::AccessDenied("The managed service image could not be verified".into());
+    let expected = client_image.with_file_name("claudeguard-daemon.exe");
+    if crate::journal::has_reparse_point_in_chain(server_image)
+        || crate::journal::has_reparse_point_in_chain(&expected)
+    {
+        return Err(denied());
+    }
+    let actual = std::fs::canonicalize(server_image).map_err(|_| denied())?;
+    let expected = std::fs::canonicalize(expected).map_err(|_| denied())?;
+    if !actual.is_file()
+        || !actual
+            .as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&expected.as_os_str().to_string_lossy())
+    {
+        return Err(denied());
+    }
+    Ok(())
+}
+
 /// Named Pipe IPC transport errors.
 #[derive(Debug)]
 pub enum PipeError {
@@ -151,12 +177,12 @@ mod win_impl {
     use std::os::windows::ffi::OsStrExt;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
-    use windows::core::PCWSTR;
+    use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
         CloseHandle, LocalFree, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND,
         ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
         ERROR_PIPE_NOT_CONNECTED, FALSE, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL,
-        INVALID_HANDLE_VALUE, TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT, WIN32_ERROR,
+        INVALID_HANDLE_VALUE, STILL_ACTIVE, TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT, WIN32_ERROR,
     };
     use windows::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -172,12 +198,13 @@ mod win_impl {
     };
     use windows::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientSessionId,
-        ImpersonateNamedPipeClient, WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-        PIPE_TYPE_BYTE, PIPE_WAIT,
+        GetNamedPipeServerProcessId, ImpersonateNamedPipeClient, WaitNamedPipeW,
+        PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
     use windows::Win32::System::Threading::{
-        CreateEventW, GetCurrentThread, OpenThreadToken, ResetEvent, SetEvent,
-        WaitForMultipleObjects, WaitForSingleObject, INFINITE,
+        CreateEventW, GetCurrentThread, GetExitCodeProcess, OpenProcess, OpenThreadToken,
+        QueryFullProcessImageNameW, ResetEvent, SetEvent, WaitForMultipleObjects,
+        WaitForSingleObject, INFINITE, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
@@ -940,6 +967,7 @@ mod win_impl {
         handle: OwnedHandle,
         io_event: SharedEvent,
         call_timeout_ms: u32,
+        managed_server: Option<OwnedHandle>,
     }
 
     impl PipeClient {
@@ -972,6 +1000,7 @@ mod win_impl {
                             handle: owned,
                             io_event,
                             call_timeout_ms: CLIENT_CALL_TIMEOUT_MS,
+                            managed_server: None,
                         });
                     }
                     Err(e) if win32_code(&e) == ERROR_PIPE_BUSY => {
@@ -992,6 +1021,18 @@ mod win_impl {
                     Err(e) => return Err(map_win32_err(&e, &format!("CreateFileW({normalized})"))),
                 }
             }
+        }
+
+        /// Connects only to the fixed managed endpoint and authenticates its SCM process.
+        pub fn connect_managed(pipe_name: &str, timeout_ms: u32) -> Result<Self, PipeError> {
+            if !normalize_pipe_name(pipe_name).eq_ignore_ascii_case(DEFAULT_PIPE_NAME) {
+                return Err(PipeError::AccessDenied(
+                    "Managed protection cannot use a redirected service endpoint".into(),
+                ));
+            }
+            let mut client = Self::connect(DEFAULT_PIPE_NAME, timeout_ms)?;
+            client.managed_server = Some(authenticate_managed_server(client.handle.raw())?);
+            Ok(client)
         }
 
         /// Overrides the per-call overlapped I/O deadline in milliseconds (default: `15_000` ms).
@@ -1176,6 +1217,52 @@ mod win_impl {
         }
     }
 
+    fn authenticate_managed_server(pipe: HANDLE) -> Result<OwnedHandle, PipeError> {
+        let denied =
+            || PipeError::AccessDenied("The managed service identity could not be verified".into());
+        let mut server_pid = 0;
+        unsafe { GetNamedPipeServerProcessId(pipe, &mut server_pid) }.map_err(|_| denied())?;
+        let service_pid = crate::service_win::managed_service_process_id().map_err(|_| denied())?;
+        if server_pid == 0 || server_pid != service_pid {
+            return Err(denied());
+        }
+        // Retain the process handle for this connection so its PID cannot be reused.
+        let process = OwnedHandle(
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, server_pid) }
+                .map_err(|_| denied())?,
+        );
+        let mut exit_code = 0;
+        unsafe { GetExitCodeProcess(process.raw(), &mut exit_code) }.map_err(|_| denied())?;
+        if exit_code != STILL_ACTIVE.0 as u32 {
+            return Err(denied());
+        }
+        let mut image = vec![0u16; 32_768];
+        let mut length = image.len() as u32;
+        unsafe {
+            QueryFullProcessImageNameW(
+                process.raw(),
+                PROCESS_NAME_WIN32,
+                PWSTR(image.as_mut_ptr()),
+                &mut length,
+            )
+        }
+        .map_err(|_| denied())?;
+        let image = String::from_utf16(&image[..length as usize]).map_err(|_| denied())?;
+        let client_image = std::env::current_exe().map_err(|_| denied())?;
+        validate_managed_server_image(std::path::Path::new(&image), &client_image)?;
+        let mut current_server_pid = 0;
+        unsafe { GetNamedPipeServerProcessId(pipe, &mut current_server_pid) }
+            .map_err(|_| denied())?;
+        unsafe { GetExitCodeProcess(process.raw(), &mut exit_code) }.map_err(|_| denied())?;
+        if current_server_pid != server_pid
+            || crate::service_win::managed_service_process_id().map_err(|_| denied())? != server_pid
+            || exit_code != STILL_ACTIVE.0 as u32
+        {
+            return Err(denied());
+        }
+        Ok(process)
+    }
+
     /// Opens a short-lived Named Pipe connection, sends `req`, and returns the response.
     pub fn send_request(
         pipe_name: &str,
@@ -1184,6 +1271,26 @@ mod win_impl {
     ) -> Result<PipeResponse, PipeError> {
         let mut client = PipeClient::connect(pipe_name, timeout_ms)?;
         client.call(req)
+    }
+
+    #[cfg(test)]
+    mod managed_identity_tests {
+        use super::*;
+
+        #[test]
+        fn a_local_named_pipe_is_rejected_without_the_scm_service_identity() {
+            let name = format!(r"\\.\pipe\BettBoxAI-identity-test-{}", std::process::id());
+            let security = build_pipe_security_attributes(PIPE_SDDL).unwrap();
+            let _server = create_pipe_instance(&to_wide_null(&name), &security, true).unwrap();
+            let client = PipeClient::connect(&name, 100).unwrap();
+            let mut server_pid = 0;
+            unsafe { GetNamedPipeServerProcessId(client.handle.raw(), &mut server_pid) }.unwrap();
+            assert_eq!(server_pid, std::process::id());
+            assert!(matches!(
+                authenticate_managed_server(client.handle.raw()),
+                Err(PipeError::AccessDenied(_))
+            ));
+        }
     }
 }
 
@@ -1231,6 +1338,10 @@ mod stub_impl {
             Err(PipeError::UnsupportedPlatform)
         }
 
+        pub fn connect_managed(_pipe_name: &str, _timeout_ms: u32) -> Result<Self, PipeError> {
+            Err(PipeError::UnsupportedPlatform)
+        }
+
         pub fn set_call_timeout_ms(&mut self, _timeout_ms: u32) {}
 
         pub fn call(&mut self, _req: &PipeRequest) -> Result<PipeResponse, PipeError> {
@@ -1274,6 +1385,41 @@ mod tests {
     fn unique_test_pipe() -> String {
         let n = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
         format!(r"\\.\pipe\BettBoxAIGuardV1-test-{}-{n}", std::process::id())
+    }
+
+    #[test]
+    fn managed_client_rejects_redirected_endpoints_before_connecting() {
+        for endpoint in [
+            unique_test_pipe(),
+            r"\\remote\pipe\BettBoxAIGuardV1".to_string(),
+            r"\\?\pipe\BettBoxAIGuardV1".to_string(),
+        ] {
+            assert!(matches!(
+                PipeClient::connect_managed(&endpoint, 1),
+                Err(PipeError::AccessDenied(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn managed_service_image_must_be_the_same_bundle_sibling() {
+        let root = tempfile::tempdir().unwrap();
+        let client = root.path().join("claudeguard-cli.exe");
+        let daemon = root.path().join("claudeguard-daemon.exe");
+        std::fs::write(&client, b"client fixture").unwrap();
+        std::fs::write(&daemon, b"service fixture").unwrap();
+        assert!(validate_managed_server_image(&daemon, &client).is_ok());
+        let other = root.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        let other_daemon = other.join("claudeguard-daemon.exe");
+        std::fs::write(&other_daemon, b"other service fixture").unwrap();
+        assert!(validate_managed_server_image(&other_daemon, &client).is_err());
+        assert!(validate_managed_server_image(&client, &client).is_err());
+        assert!(validate_managed_server_image(&other.join("missing.exe"), &client).is_err());
+        let link = root.path().join("linked-service.exe");
+        if std::os::windows::fs::symlink_file(&daemon, &link).is_ok() {
+            assert!(validate_managed_server_image(&link, &client).is_err());
+        }
     }
 
     struct MockPipeActor {

@@ -431,7 +431,7 @@ fn run_managed_marker() -> CliOutput {
 
 fn run_managed_status(pipe_name: &str, timeout_ms: u32) -> CliOutput {
     let enrolled = read_machine_marker().unwrap_or(true);
-    match PipeClient::connect(pipe_name, timeout_ms)
+    match PipeClient::connect_managed(pipe_name, timeout_ms)
         .and_then(|mut c| c.call(&PipeRequest::GetManagedStatus))
     {
         Ok(PipeResponse::ManagedStatus { state }) => CliOutput {
@@ -481,7 +481,7 @@ fn run_managed_request(pipe_name: &str, timeout_ms: u32, bytes: &[u8]) -> CliOut
         Ok(req) => req,
         Err(error) => return managed_error(&error),
     };
-    match PipeClient::connect(pipe_name, timeout_ms).and_then(|mut c| c.call(&request)) {
+    match PipeClient::connect_managed(pipe_name, timeout_ms).and_then(|mut c| c.call(&request)) {
         Ok(response) => {
             let success = !matches!(&response, PipeResponse::Error { .. })
                 && !matches!(&response,PipeResponse::GuardedHold{receipt} if !receipt.blocked||!receipt.cancelled);

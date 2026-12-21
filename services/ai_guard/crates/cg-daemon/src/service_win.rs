@@ -181,6 +181,18 @@ pub enum ServiceState {
     Unknown,
 }
 
+#[cfg(windows)]
+fn validate_managed_service_process_info(
+    state: u32,
+    service_type: u32,
+    process_id: u32,
+) -> Result<u32, String> {
+    if state != 4 || service_type != 0x10 || process_id == 0 {
+        return Err("The managed protection service process is not ready".into());
+    }
+    Ok(process_id)
+}
+
 /// Outcome returned by [`install_service`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceInstallStatus {
@@ -927,14 +939,37 @@ mod win_service {
         query_service_handle_state(service.0)
     }
 
-    fn query_service_handle_state(service: SC_HANDLE) -> Result<ServiceState, String> {
+    /// Reads the fixed own-process service identity using query-only SCM rights.
+    pub(crate) fn managed_service_process_id() -> Result<u32, String> {
+        let name = to_wide_null(SERVICE_NAME);
+        let scm = ScHandleGuard(
+            unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
+                .map_err(|_| "Cannot verify the managed service identity".to_string())?,
+        );
+        let service = ScHandleGuard(
+            unsafe { OpenServiceW(scm.0, PCWSTR(name.as_ptr()), SERVICE_QUERY_STATUS) }
+                .map_err(|_| "Cannot verify the managed service identity".to_string())?,
+        );
+        let info = query_service_handle_info(service.0)?;
+        validate_managed_service_process_info(
+            info.dwCurrentState.0,
+            info.dwServiceType.0,
+            info.dwProcessId,
+        )
+    }
+
+    fn query_service_handle_info(service: SC_HANDLE) -> Result<SERVICE_STATUS_PROCESS, String> {
         let mut buf = [0u8; std::mem::size_of::<SERVICE_STATUS_PROCESS>()];
         let mut needed = 0u32;
         unsafe {
             QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO, Some(&mut buf), &mut needed)
         }
         .map_err(|e| format!("QueryServiceStatusEx failed: {e}"))?;
-        let info: SERVICE_STATUS_PROCESS = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast()) };
+        Ok(unsafe { std::ptr::read_unaligned(buf.as_ptr().cast()) })
+    }
+
+    fn query_service_handle_state(service: SC_HANDLE) -> Result<ServiceState, String> {
+        let info = query_service_handle_info(service)?;
         Ok(match info.dwCurrentState.0 {
             1 => ServiceState::Stopped,
             2 => ServiceState::StartPending,
@@ -980,6 +1015,9 @@ mod stub_service {
 }
 
 #[cfg(windows)]
+pub(crate) use win_service::managed_service_process_id;
+
+#[cfg(windows)]
 pub use win_service::{
     install_managed_service, install_service, query_service_status, run_as_windows_service,
     uninstall_service,
@@ -1005,6 +1043,26 @@ mod tests {
     use cg_platform::UnsupportedPlatformDriver;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    #[test]
+    fn managed_pipe_identity_requires_running_own_process_with_nonzero_pid() {
+        assert_eq!(
+            validate_managed_service_process_info(4, 0x10, 1234),
+            Ok(1234)
+        );
+        for (state, service_type, pid) in [
+            (1, 0x10, 1234),
+            (2, 0x10, 1234),
+            (3, 0x10, 1234),
+            (5, 0x10, 1234),
+            (6, 0x10, 1234),
+            (7, 0x10, 1234),
+            (4, 0x20, 1234),
+            (4, 0x110, 1234),
+            (4, 0x10, 0),
+        ] {
+            assert!(validate_managed_service_process_info(state, service_type, pid).is_err());
+        }
+    }
     static SVC_TEST_PIPE_SEQ: AtomicU64 = AtomicU64::new(1);
 
     #[test]
