@@ -32,7 +32,7 @@ Assert-BettBoxManagedRunner ($text.Contains('$preserved = Wait-BettBoxManagedLab
 Assert-BettBoxManagedRunner ($text.Contains("'Clean-Windows-Offline-Test-Binaries'")) 'Only the known clean baseline may be restored'
 Assert-BettBoxManagedRunner ($text.Contains('ExpectedInstallerSha256') -and $text.Contains('Guest installer hash mismatch') -and $text.Contains('Installed backend file hash mismatch')) 'The installer and copied backend need independent hash checks'
 Assert-BettBoxManagedRunner ($text -notmatch '(?i)New-ScheduledTask|Register-ScheduledTask|schtasks|Invoke-Expression|scriptblock\]::Create|Remove-VMSnapshot|Remove-VM\s|Set-VMNetworkAdapter|Set-VMSwitch|Set-NetRoute|Remove-NetRoute') 'Runner must not create persistent tasks, accept executable callbacks, or weaken lab isolation'
-$sensitive = @('New-NetFirewallRule', 'Remove-NetFirewallRule', 'Stop-Process', 'Stop-Job', 'Start-Job', 'Set-ExecutionPolicy')
+$sensitive = @('New-NetFirewallRule', 'Remove-NetFirewallRule', 'Stop-Process', 'Stop-Job', 'Start-Job', 'Set-ExecutionPolicy', 'Set-NetIPInterface', 'Remove-NetIPAddress', 'New-NetIPAddress')
 $commands = @($ast.FindAll({ param($node) $node -is [Management.Automation.Language.CommandAst] }, $true))
 foreach ($command in $commands) {
     if ($command.GetCommandName() -notin $sensitive) { continue }
@@ -50,6 +50,9 @@ Assert-BettBoxManagedRunner ($text.Contains('core-crash-first') -and $text.Conta
 Assert-BettBoxManagedRunner ($text.Contains('changed-ip-held') -and $text.Contains("'1.1.1.1'")) 'Synthetic changed-exit hold must be covered'
 Assert-BettBoxManagedRunner ($text.Contains('final-held-proxy') -and $text.Contains('final-held-direct') -and $text.Contains('final-ordinary')) 'Final hold needs real traffic and an ordinary positive control'
 Assert-BettBoxManagedRunner ($text.Contains('Assert-BettBoxManagedLabEvidence -Entries $entries -Checks $checks.ToArray()')) 'Receiver evidence must confirm both positive and blocked requests'
+Assert-BettBoxManagedRunner ($text.Contains("Connect-VMNetworkAdapter -VMNetworkAdapter `$restoredAdapters[0] -SwitchName 'BettBox-AI-Isolated-Lab'") -and $text.Contains("'00155D017E0A'")) 'Restored hardware may only connect the pinned MAC to the private lab switch'
+Assert-BettBoxManagedRunner ($text.Contains("if (`$adapters.Count -ne 1) { throw 'Unexpected VM network adapter count' }") -and $text.Contains("New-NetIPAddress -InterfaceIndex `$index -AddressFamily IPv4 -IPAddress 192.0.2.10 -PrefixLength 24") -and $text.Contains("if (@((Get-NetRoute) | Where-Object { `$_.DestinationPrefix -in '0.0.0.0/0', '::/0' }).Count) { throw 'Unexpected default route after baseline preparation' }")) 'Baseline network preparation must validate adapter count and remain private without a default route'
+Assert-BettBoxManagedRunner ($text.Contains('if ($rcv -and $receiverPrepared)') -and $text.Contains('$proFilesPrepared')) 'Cleanup must not act on guest resources that this run never prepared'
 $receiverText = [IO.File]::ReadAllText($receiver)
 Assert-BettBoxManagedRunner ($receiverText.Contains("'192.0.2.20'") -and $receiverText.Contains("'AI-GUARD-RCV'") -and $receiverText.Contains("@('8.8.8.8', '1.1.1.1')")) 'Receiver must stay fixed to offline synthetic data'
 Write-Output "$count managed service runner checks passed"

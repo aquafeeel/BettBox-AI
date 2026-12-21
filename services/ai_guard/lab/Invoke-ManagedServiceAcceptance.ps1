@@ -6,6 +6,7 @@ param(
     [pscredential]$ProtectedCredential,
     [pscredential]$ReceiverCredential,
     [string]$OutputDirectory,
+    [string]$PreservationCheckpoint,
     [switch]$ResetDisposableGuest
 )
 
@@ -18,6 +19,7 @@ function Invoke-BettBoxManagedServiceAcceptance {
         [Parameter(Mandatory)][pscredential]$ProCredential,
         [Parameter(Mandatory)][pscredential]$RcvCredential,
         [Parameter(Mandatory)][string]$EvidenceDirectory,
+        [string]$ExistingPreservationCheckpoint,
         [switch]$RestoreCleanDisposableGuest
     )
     $ErrorActionPreference = 'Stop'
@@ -47,6 +49,8 @@ function Invoke-BettBoxManagedServiceAcceptance {
     $pro = $null
     $rcv = $null
     $enrolled = $false
+    $receiverPrepared = $false
+    $proFilesPrepared = $false
     $checks = [Collections.Generic.List[object]]::new()
     $result = [ordered]@{schema = 1; success = $false; run = $id; source_commit = $bundle.Manifest.source_commit; installer_sha256 = $ExpectedInstallerSha256; receiver_core_sha256 = $receiverCoreHash; synthetic_exit = '8.8.8.8'; real_accounts_used = $false}
     try {
@@ -58,7 +62,9 @@ function Invoke-BettBoxManagedServiceAcceptance {
             (Get-VMSwitch -Name BettBox-AI-Isolated-Lab).SwitchType -ne 'Private') { throw 'Unexpected fixed Hyper-V lab identity' }
         foreach ($vm in $proVm, $rcvVm) {
             $adapters = @(Get-VMNetworkAdapter -VM $vm)
-            if ($adapters.Count -ne 1 -or $adapters[0].SwitchName -cne 'BettBox-AI-Isolated-Lab') { throw 'Unexpected VM network attachment' }
+            if ($adapters.Count -ne 1) { throw 'Unexpected VM network adapter count' }
+            $detachedProtectedBaseline = $vm.Id -eq $proVm.Id -and [string]::IsNullOrEmpty($adapters[0].SwitchName)
+            if ($adapters[0].SwitchName -cne 'BettBox-AI-Isolated-Lab' -and -not $detachedProtectedBaseline) { throw 'Unexpected VM network attachment' }
         }
         if ($rcvVm.State -ne 'Running' -or $proVm.CheckpointType -ne 'Standard') { throw 'Receiver must be running and protected VM must use standard checkpoints' }
         $baseline = @(Get-VMSnapshot -VM $proVm | Where-Object { $_.Name -ceq 'Clean-Windows-Offline-Test-Binaries' })
@@ -68,12 +74,22 @@ function Invoke-BettBoxManagedServiceAcceptance {
         $result.protected_vm_id = [string]$proVm.Id
         $result.receiver_vm_id = [string]$rcvVm.Id
         Write-Host 'Preserving current protected guest before restoring its clean lab checkpoint'
-        Checkpoint-VM -VM $proVm -SnapshotName ("Managed-Before-$id")
-        $preserved = Wait-BettBoxManagedLabCheckpoint -VMId $proVm.Id -Name ("Managed-Before-$id")
+        if ($ExistingPreservationCheckpoint) {
+            $preserved = Wait-BettBoxManagedLabCheckpoint -VMId $proVm.Id -Name $ExistingPreservationCheckpoint
+            $result.reused_preservation_checkpoint = $true
+        } else {
+            Checkpoint-VM -VM $proVm -SnapshotName ("Managed-Before-$id")
+            $preserved = Wait-BettBoxManagedLabCheckpoint -VMId $proVm.Id -Name ("Managed-Before-$id")
+            $result.reused_preservation_checkpoint = $false
+        }
         $result.preserved_snapshot_id = [string]$preserved.Id
         $result.preserved_snapshot_name = $preserved.Name
         [IO.File]::WriteAllText((Join-Path $output 'preserved-state.json'), ($result | ConvertTo-Json -Depth 5), [Text.UTF8Encoding]::new($false))
         Restore-VMSnapshot -VMSnapshot $baseline[0] -Confirm:$false
+        $restoredAdapters = @(Get-VMNetworkAdapter -VMName 'BettBox-AI-Test-Pro')
+        if ($restoredAdapters.Count -ne 1 -or $restoredAdapters[0].MacAddress -cne '00155D017E0A' -or
+            ($restoredAdapters[0].SwitchName -and $restoredAdapters[0].SwitchName -cne 'BettBox-AI-Isolated-Lab')) { throw 'Unexpected restored baseline adapter' }
+        Connect-VMNetworkAdapter -VMNetworkAdapter $restoredAdapters[0] -SwitchName 'BettBox-AI-Isolated-Lab'
         if ((Get-VM -Id $proVm.Id).State -eq 'Off') { Start-VM -VM $proVm | Out-Null }
         $until = [DateTime]::UtcNow.AddMinutes(3)
         do {
@@ -81,6 +97,33 @@ function Invoke-BettBoxManagedServiceAcceptance {
             catch { if ([DateTime]::UtcNow -ge $until) { throw }; Start-Sleep -Seconds 3 }
         } until ($null -ne $pro)
         $rcv = New-PSSession -VMId $rcvVm.Id -Credential $RcvCredential
+        Write-Host 'Preparing the restored baseline on its single private lab adapter without a gateway'
+        $result.network_preparation = Invoke-Command -Session $pro -ScriptBlock {
+            $global:ErrorActionPreference = 'Stop'
+            if ($env:COMPUTERNAME -cne 'AI-GUARD-PRO' -or @((Get-NetRoute) | Where-Object { $_.DestinationPrefix -in '0.0.0.0/0', '::/0' }).Count) { throw 'Unexpected guest identity or default route before baseline preparation' }
+            $adapters = @(Get-NetAdapter)
+            if ($adapters.Count -ne 1 -or $adapters[0].MacAddress.Replace('-', '') -cne '00155D017E0A') { throw 'Unexpected guest adapter before baseline preparation' }
+            $index = $adapters[0].InterfaceIndex
+            $before = @(Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -ne '127.0.0.1' })
+            if (@($before | Where-Object { $_.InterfaceIndex -ne $index -or ($_.IPAddress -cne '192.0.2.10' -and $_.IPAddress -notmatch '^169\.254\.\d{1,3}\.\d{1,3}$') }).Count) { throw 'Unexpected existing baseline IPv4 address' }
+            Set-NetIPInterface -InterfaceIndex $index -AddressFamily IPv4 -Dhcp Disabled
+            foreach ($address in @(Get-NetIPAddress -InterfaceIndex $index -AddressFamily IPv4)) {
+                if ($address.IPAddress -match '^169\.254\.') { Remove-NetIPAddress -InputObject $address -Confirm:$false }
+                elseif ($address.IPAddress -cne '192.0.2.10' -or $address.PrefixLength -ne 24) { throw 'Unexpected existing fixed baseline address' }
+            }
+            if (-not (Get-NetIPAddress -InterfaceIndex $index -AddressFamily IPv4 -IPAddress 192.0.2.10 -ErrorAction SilentlyContinue)) {
+                New-NetIPAddress -InterfaceIndex $index -AddressFamily IPv4 -IPAddress 192.0.2.10 -PrefixLength 24 | Out-Null
+            }
+            $until = [DateTime]::UtcNow.AddSeconds(15)
+            do {
+                $ready = @(Get-NetIPAddress -InterfaceIndex $index -AddressFamily IPv4 | Where-Object { $_.IPAddress -ceq '192.0.2.10' -and $_.PrefixLength -eq 24 -and $_.AddressState -eq 'Preferred' })
+                if ($ready.Count -eq 1) { break }
+                Start-Sleep -Milliseconds 250
+            } while ([DateTime]::UtcNow -lt $until)
+            if ($ready.Count -ne 1) { throw 'Static lab IPv4 did not become ready' }
+            if (@((Get-NetRoute) | Where-Object { $_.DestinationPrefix -in '0.0.0.0/0', '::/0' }).Count) { throw 'Unexpected default route after baseline preparation' }
+            [pscustomobject]@{computer = $env:COMPUTERNAME; adapter_mac = $adapters[0].MacAddress; address = '192.0.2.10/24'; default_routes = 0; prior_addresses = @($before | Select-Object IPAddress, PrefixLength)}
+        }
         foreach ($pair in @(@($pro, 'AI-GUARD-PRO', '192.0.2.10', 'C:\BettBox-AI-Acceptance'), @($rcv, 'AI-GUARD-RCV', '192.0.2.20', 'C:\BettBox-AI-Lab'))) {
             # The first command in either guest is read-only isolation validation.
             Invoke-Command -Session $pair[0] -ArgumentList $pair[1], $pair[2] -ScriptBlock {
@@ -98,6 +141,7 @@ function Invoke-BettBoxManagedServiceAcceptance {
                 New-Item -ItemType Directory -Path "$root\Tools", "$root\Chain\$run" -Force | Out-Null
                 Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned -Force
             }
+            if ($pair[1] -ceq 'AI-GUARD-PRO') { $proFilesPrepared = $true }
             foreach ($name in 'Invoke-LabProcess.ps1', 'Managed-LabHelpers.ps1') {
                 Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination ($pair[3] + '\Tools\' + $name) -ToSession $pair[0] -Force
             }
@@ -125,6 +169,8 @@ function Invoke-BettBoxManagedServiceAcceptance {
         foreach ($name in 'Invoke-LabCore.ps1', 'managed-receiver.ps1') {
             Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination ('C:\BettBox-AI-Lab\Tools\' + $name) -ToSession $rcv -Force
         }
+        $receiverPrepared = $true
+        Write-Host 'Starting the run-owned receiver and two synthetic SOCKS nodes'
         Invoke-Command -Session $rcv -ArgumentList $id, $receiverCoreHash -ScriptBlock {
             param($run, $expectedHash)
             $global:ErrorActionPreference = 'Stop'
@@ -152,6 +198,7 @@ function Invoke-BettBoxManagedServiceAcceptance {
             foreach ($role in 'airport', 'residential') { $global:BettBoxLabCores[$role] = Start-BettBoxLabCore -Role $role -RunId $run }
         }
         $guestSetup = "C:\BettBox-AI-Acceptance\Chain\$id\lab-setup.exe"
+        Write-Host 'Installing the verified lab package and managed protection service'
         Copy-Item -LiteralPath $setup.FullName -Destination $guestSetup -ToSession $pro
         $result.install = Invoke-Command -Session $pro -ArgumentList $guestSetup, $ExpectedInstallerSha256, $bundle.Manifest.source_commit, $id -ScriptBlock {
             param($setupPath, $expectedHash, $commit, $run)
@@ -338,7 +385,7 @@ function Invoke-BettBoxManagedServiceAcceptance {
                 }
             } catch { $result.success = $false; $result.final_hold_error = $_.Exception.Message }
         }
-        if ($rcv) {
+        if ($rcv -and $receiverPrepared) {
             try {
                 $result.receiver_cleanup = Invoke-Command -Session $rcv -ArgumentList $id -ScriptBlock {
                     param($run)
@@ -363,7 +410,7 @@ function Invoke-BettBoxManagedServiceAcceptance {
                 if (Test-Path -LiteralPath $output) { Copy-Item -LiteralPath "C:\BettBox-AI-Lab\Chain\$id" -Destination (Join-Path $output 'receiver') -FromSession $rcv -Recurse }
             } catch { $result.success = $false; $result.receiver_error = $_.Exception.Message }
         }
-        if ($pro -and (Test-Path -LiteralPath $output)) {
+        if ($pro -and $proFilesPrepared -and (Test-Path -LiteralPath $output)) {
             try { Copy-Item -LiteralPath "C:\BettBox-AI-Acceptance\Chain\$id" -Destination (Join-Path $output 'protected') -FromSession $pro -Recurse }
             catch { $result.success = $false; $result.evidence_copy_error = $_.Exception.Message }
         }
@@ -381,5 +428,5 @@ function Invoke-BettBoxManagedServiceAcceptance {
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
-    Invoke-BettBoxManagedServiceAcceptance -InstallerPath $Installer -ExpectedInstallerSha256 $InstallerSha256 -Application $ApplicationDirectory -ProCredential $ProtectedCredential -RcvCredential $ReceiverCredential -EvidenceDirectory $OutputDirectory -RestoreCleanDisposableGuest:$ResetDisposableGuest
+    Invoke-BettBoxManagedServiceAcceptance -InstallerPath $Installer -ExpectedInstallerSha256 $InstallerSha256 -Application $ApplicationDirectory -ProCredential $ProtectedCredential -RcvCredential $ReceiverCredential -EvidenceDirectory $OutputDirectory -ExistingPreservationCheckpoint $PreservationCheckpoint -RestoreCleanDisposableGuest:$ResetDisposableGuest
 }
