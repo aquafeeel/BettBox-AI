@@ -94,6 +94,8 @@ pub struct BettboxPatrolReport {
 
 /// Events serialized by the single-writer coordinator thread.
 pub enum CoordinatorEvent {
+    /// Internal coalesced monitor event. The worker presents it to actors as `Tick`.
+    MonitorTick,
     Pipe {
         req: PipeRequest,
         reply: SyncSender<PipeResponse>,
@@ -189,6 +191,7 @@ pub struct CoordinatorHandle {
     snapshot: SnapshotStore,
     tx: SyncSender<CoordinatorEvent>,
     stopped: Arc<AtomicBool>,
+    monitor_tick_pending: Arc<AtomicBool>,
     worker: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
@@ -265,8 +268,14 @@ impl CoordinatorHandle {
 
     /// Enqueues a background monitor tick (non-blocking; drops cleanly if busy).
     pub fn try_tick(&self) {
-        if !self.stopped.load(Ordering::Acquire) {
-            let _ = self.tx.try_send(CoordinatorEvent::Tick);
+        if !self.stopped.load(Ordering::Acquire)
+            && self
+                .monitor_tick_pending
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            && self.tx.try_send(CoordinatorEvent::MonitorTick).is_err()
+        {
+            self.monitor_tick_pending.store(false, Ordering::Release);
         }
     }
 
@@ -341,6 +350,8 @@ where
     let (initial_snapshot, mut actor, extra) = factory(tx.clone())?;
     let snapshot = SnapshotStore::new(initial_snapshot);
     let stopped = Arc::new(AtomicBool::new(false));
+    let monitor_tick_pending = Arc::new(AtomicBool::new(false));
+    let worker_tick_pending = monitor_tick_pending.clone();
     let worker_snapshot = snapshot.clone();
     let worker_tx = tx.clone();
 
@@ -355,7 +366,17 @@ where
                 if matches!(event, CoordinatorEvent::Shutdown) {
                     break;
                 }
-                if actor.on_event(event, &ctx) == ActorControl::Stop {
+                let coalesced_tick = matches!(event, CoordinatorEvent::MonitorTick);
+                let event = if coalesced_tick {
+                    CoordinatorEvent::Tick
+                } else {
+                    event
+                };
+                let control = actor.on_event(event, &ctx);
+                if coalesced_tick {
+                    worker_tick_pending.store(false, Ordering::Release);
+                }
+                if control == ActorControl::Stop {
                     break;
                 }
             }
@@ -367,6 +388,7 @@ where
             snapshot,
             tx,
             stopped,
+            monitor_tick_pending,
             worker: Arc::new(Mutex::new(Some(handle))),
         },
         extra,
@@ -380,4 +402,131 @@ pub fn start_coordinator(
 ) -> CoordinatorHandle {
     let (handle, ()) = start_coordinator_with(|_| (initial_snapshot, actor, ()));
     handle
+}
+
+#[cfg(test)]
+mod monitor_queue_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    struct SlowTickActor {
+        ticks: Arc<AtomicUsize>,
+        started: SyncSender<()>,
+        release: mpsc::Receiver<()>,
+    }
+
+    impl CoordinatorActor for SlowTickActor {
+        fn on_event(
+            &mut self,
+            event: CoordinatorEvent,
+            _: &CoordinatorContext<'_>,
+        ) -> ActorControl {
+            match event {
+                CoordinatorEvent::Tick => {
+                    if self.ticks.fetch_add(1, Ordering::AcqRel) == 0 {
+                        self.started.send(()).unwrap();
+                        self.release.recv_timeout(Duration::from_secs(5)).unwrap();
+                    }
+                }
+                CoordinatorEvent::Pipe { reply, .. } => {
+                    let _ = reply.send(PipeResponse::Ack {
+                        receipt: None,
+                        snapshot: None,
+                    });
+                }
+                _ => {}
+            }
+            ActorControl::Continue
+        }
+    }
+
+    #[test]
+    fn slow_monitor_check_cannot_accumulate_ahead_of_user_commands() {
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let (started, started_rx) = mpsc::sync_channel(1);
+        let (release, release_rx) = mpsc::sync_channel(1);
+        let handle = start_coordinator(
+            GuardSnapshot::default(),
+            Box::new(SlowTickActor {
+                ticks: ticks.clone(),
+                started,
+                release: release_rx,
+            }),
+        );
+        handle.try_tick();
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        for _ in 0..64 {
+            handle.try_tick();
+        }
+        let (reply, received) = mpsc::sync_channel(1);
+        handle
+            .event_sender()
+            .send(CoordinatorEvent::Pipe {
+                req: PipeRequest::RecheckNow { target_id: None },
+                reply,
+            })
+            .unwrap();
+        release.send(()).unwrap();
+        assert!(matches!(
+            received.recv_timeout(Duration::from_secs(5)),
+            Ok(PipeResponse::Ack { .. })
+        ));
+        assert_eq!(
+            ticks.load(Ordering::Acquire),
+            1,
+            "Only one queued or running monitor check may exist"
+        );
+        handle.try_tick();
+        let _ = handle.dispatch(PipeRequest::RecheckNow { target_id: None });
+        assert_eq!(
+            ticks.load(Ordering::Acquire),
+            2,
+            "A completed check must allow the next monitor check"
+        );
+        handle.shutdown();
+    }
+
+    #[test]
+    fn a_full_queue_does_not_permanently_suppress_future_monitor_checks() {
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let (started, started_rx) = mpsc::sync_channel(1);
+        let (release, release_rx) = mpsc::sync_channel(1);
+        let handle = start_coordinator(
+            GuardSnapshot::default(),
+            Box::new(SlowTickActor {
+                ticks: ticks.clone(),
+                started,
+                release: release_rx,
+            }),
+        );
+        handle.event_sender().send(CoordinatorEvent::Tick).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        for _ in 0..QUEUE_CAPACITY {
+            let (reply, _) = mpsc::sync_channel(1);
+            handle
+                .event_sender()
+                .try_send(CoordinatorEvent::Pipe {
+                    req: PipeRequest::RecheckNow { target_id: None },
+                    reply,
+                })
+                .unwrap();
+        }
+        handle.try_tick();
+        release.send(()).unwrap();
+        let (reply, received) = mpsc::sync_channel(1);
+        handle
+            .event_sender()
+            .send(CoordinatorEvent::Pipe {
+                req: PipeRequest::RecheckNow { target_id: None },
+                reply,
+            })
+            .unwrap();
+        received.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(ticks.load(Ordering::Acquire), 1);
+        handle.try_tick();
+        let _ = handle.dispatch(PipeRequest::RecheckNow { target_id: None });
+        assert_eq!(ticks.load(Ordering::Acquire), 2);
+        handle.shutdown();
+    }
 }

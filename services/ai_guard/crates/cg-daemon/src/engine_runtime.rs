@@ -4418,7 +4418,7 @@ impl CoordinatorActor for RealEngineActor {
             CoordinatorEvent::Pipe { req, reply } => {
                 self.handle_pipe_request(req, reply, ctx.snapshot);
             }
-            CoordinatorEvent::Tick => {
+            CoordinatorEvent::Tick | CoordinatorEvent::MonitorTick => {
                 let now = now_unix_secs();
                 let _ = self.poll_wake_grace_expiry(now);
                 self.step_and_run(EngineEvent::Tick, now);
